@@ -1,0 +1,32 @@
+# Runtime output — regenerated on every run, never source
+logs/
+reports/
+backups/
+*.log
+
+# Local state: deep-run cadence and the config-drift baseline.
+# Machine-specific, and the baseline records local admin accounts,
+# startup entries, Defender exclusions and listening ports.
+config/state.json
+
+# Your real server config. It carries install paths and may point at
+# credential files. config/servers.example.json is the tracked template —
+# copy it to config/servers.json and edit that.
+config/servers.json
+
+# Debloat reports list every program installed on the machine.
+debloat-candidates*.csv
+*.results.csv
+*.protected.txt
+
+# Backup archives
+*.zip
+
+# Editor / OS noise
+.vs/
+.vscode/
+*.suo
+*.user
+Thumbs.db
+desktop.ini
+.DS_Store

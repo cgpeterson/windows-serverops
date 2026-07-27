@@ -1,0 +1,99 @@
+<!doctype html><html><head><meta charset="utf-8">
+<title>Deep Maintenance - GAMEBOX</title>
+<style>:root{color-scheme:light dark}
+*{box-sizing:border-box}
+body{font:14px/1.55 -apple-system,Segoe UI,Roboto,sans-serif;margin:0;padding:32px;
+     background:#f6f7f9;color:#16181d}
+.wrap{max-width:1100px;margin:0 auto}
+h1{font-size:22px;margin:0 0 4px}
+h2{font-size:15px;margin:32px 0 10px;padding-bottom:6px;border-bottom:1px solid #dfe2e8;
+   text-transform:uppercase;letter-spacing:.06em;color:#5b6270}
+.meta{color:#6b7280;font-size:13px;margin-bottom:22px}
+.badge{display:inline-block;padding:3px 11px;border-radius:99px;font-weight:600;font-size:12px}
+.badge.ok{background:#dcf5e4;color:#186a3b}
+.badge.warn{background:#fdf0d5;color:#8a5a00}
+.badge.crit{background:#fde0e0;color:#94202a}
+.card{background:#fff;border:1px solid #e3e6eb;border-radius:10px;padding:16px 18px;margin-bottom:14px}
+.find{border-left:4px solid #d9a441;padding:11px 15px;margin-bottom:9px;background:#fff;
+      border-radius:0 8px 8px 0;border-top:1px solid #e3e6eb;border-right:1px solid #e3e6eb;
+      border-bottom:1px solid #e3e6eb}
+.find.Critical{border-left-color:#c0392b}
+.find.Info{border-left-color:#5b8def}
+.find b{display:block;margin-bottom:2px}
+.find span{color:#5b6270;font-size:13px}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th{text-align:left;background:#f0f2f5;padding:7px 10px;font-weight:600;border-bottom:1px solid #dfe2e8}
+td{padding:6px 10px;border-bottom:1px solid #eef0f3;vertical-align:top}
+tr:last-child td{border-bottom:none}
+pre{background:#f0f2f5;padding:12px 14px;border-radius:8px;overflow-x:auto;font-size:12.5px;
+    margin:0;white-space:pre-wrap;word-break:break-word}
+.muted{color:#8b919c;font-style:italic}
+.note{color:#6b7280;font-size:12.5px;margin:0 0 9px}
+.tiles{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:8px}
+.tile{background:#fff;border:1px solid #e3e6eb;border-radius:10px;padding:13px 17px;min-width:150px}
+.tile .k{color:#6b7280;font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
+.tile .v{font-size:19px;font-weight:600;margin-top:3px}
+@media(prefers-color-scheme:dark){
+ body{background:#111318;color:#e6e8ec}
+ .card,.find,.tile{background:#1a1d24;border-color:#2a2f39}
+ h2{border-color:#2a2f39;color:#9aa3b2}
+ th{background:#20242c;border-color:#2a2f39}
+ td{border-color:#232830}
+ pre{background:#20242c}
+ .badge.ok{background:#12381f;color:#7ee2a2}
+ .badge.warn{background:#3a2c0d;color:#f0c674}
+ .badge.crit{background:#3d1518;color:#f28b8b}
+}</style></head><body><div class="wrap">
+<h1>Deep Maintenance - GAMEBOX</h1>
+<div class="meta"> &middot; Deep run &middot; Monday, July 27 2026, 00:13 &middot; took 0 min &middot; <span class="badge crit">2 critical, 2 warnings</span></div>
+<div class="tiles">
+<div class="tile"><div class="k">Space reclaimed</div><div class="v">13.73 GB</div></div>
+</div>
+<h2>Needs your attention</h2>
+<div class="find Critical"><b>Drive not healthy: ST2000DM006-2DM164 (Disk 1)</b><span>HealthStatus=Warning, 41 reallocated sectors, 52418 power-on hours. Back up anything on this disk now.</span></div>
+<div class="find Critical"><b>3 storage-related errors in the last 26h</b><span>Sources: disk, Ntfs. On aging drives these precede failure - treat as an early warning, not noise.</span></div>
+<div class="find Warning"><b>C: low on space</b><span>14.2% free (32.4 GB of 228.0 GB)</span></div>
+<div class="find Warning"><b>31 failed logons in 26h</b><span>Above the alert threshold of 25. Busiest: administrator from 203.0.113.42 with 24 attempts. On an internet-exposed box this is usually automated password guessing against RDP or SMB.</span></div>
+<div class="find Info"><b>Debloat report refreshed</b><span>Review reports\debloat-candidates.csv, delete the rows for anything you want to KEEP, then run Invoke-Debloat.ps1.</span></div>
+<h2>Disk space</h2>
+<div class="card">
+<table><thead><tr><th>Drive</th><th>Label</th><th>Total</th><th>Free</th><th>Free %</th><th>Since last run</th></tr></thead><tbody><tr><td>C:</td><td>System</td><td>228.00 GB</td><td>32.40 GB</td><td>14.2%</td><td>+1.71 GB</td></tr><tr><td>D:</td><td>Games</td><td>3.73 TB</td><td>1.34 TB</td><td>35.9%</td><td>+11.02 GB</td></tr></tbody></table>
+</div>
+<h2>Physical drives</h2>
+<div class="card">
+<p class="note">Wear is the SSD endurance indicator: 0 is new, 100 means the rated write endurance is used up.</p>
+<table><thead><tr><th>Disk</th><th>Media</th><th>Size</th><th>Health</th><th>Operational</th><th>Wear %</th><th>Temp C</th><th>Power-on h</th><th>Read err</th><th>Write err</th></tr></thead><tbody><tr><td>WDC WDS240G2G0A-00JH30</td><td>SSD</td><td>223.57 GB</td><td>Healthy</td><td>OK</td><td>71</td><td>38</td><td>48211</td><td>0</td><td>0</td></tr><tr><td>ST2000DM006-2DM164</td><td>HDD</td><td>1.82 TB</td><td>Warning</td><td>OK</td><td></td><td>44</td><td>52418</td><td>137</td><td>41</td></tr><tr><td>ST2000DM006-2DM164</td><td>HDD</td><td>1.82 TB</td><td>Healthy</td><td>OK</td><td></td><td>43</td><td>52402</td><td>2</td><td>0</td></tr></tbody></table>
+</div>
+<h2>Antivirus</h2>
+<div class="card">
+<table><thead><tr><th>Check</th><th>Value</th></tr></thead><tbody><tr><td>Real-time protection</td><td>True</td></tr><tr><td>Signature age (days)</td><td>0</td></tr><tr><td>Last full scan</td><td>2026-07-27 03:14</td></tr><tr><td>Tamper protection</td><td>True</td></tr></tbody></table>
+</div>
+<h2>Configuration drift</h2>
+<div class="card">
+<p class="note">A new local administrator, a new Defender exclusion, or an unexpected listening port are among the highest-signal indicators that something is wrong. Exclusions in particular are a favourite hiding place.</p>
+<pre>No changes to administrators, startup items, Defender exclusions, or listening ports since the last run.</pre>
+</div>
+<h2>Failed logons</h2>
+<div class="card">
+<table><thead><tr><th>Account</th><th>Source</th><th>Attempts</th></tr></thead><tbody><tr><td>administrator</td><td>203.0.113.42</td><td>24</td></tr><tr><td>admin</td><td>203.0.113.42</td><td>5</td></tr><tr><td>localuser</td><td>192.0.2.15</td><td>2</td></tr></tbody></table>
+</div>
+<h2>Backups</h2>
+<div class="card">
+<p class="note">These live on the same machine. They protect against corruption and mistakes, not against the machine dying. Copy them off-box periodically.</p>
+<table><thead><tr><th>Server</th><th>Source</th><th>Archive</th><th>Source_Size</th><th>Archive_Size</th></tr></thead><tbody><tr><td>Palworld</td><td>C:\SteamLibrary\...\SaveGames</td><td>Palworld_2026-07-27_0203.zip</td><td>612.40 MB</td><td>198.11 MB</td></tr></tbody></table>
+</div>
+<h2>Volume optimization</h2>
+<div class="card">
+<p class="note">Never defragment an SSD. This step reads the media type and picks the right operation per drive.</p>
+<table><thead><tr><th>Volume</th><th>Media</th><th>Action</th></tr></thead><tbody><tr><td>C:</td><td>SSD</td><td>TRIM</td></tr><tr><td>D:</td><td>HDD</td><td>defrag</td></tr></tbody></table>
+</div>
+<h2>Windows Update</h2>
+<div class="card">
+<table><thead><tr><th>Title</th><th>Type</th><th>Size</th><th>Action</th></tr></thead><tbody><tr><td>2026-07 Cumulative Update for Windows 11 (KB5069841)</td><td>Software</td><td>712.30 MB</td><td>install</td></tr><tr><td>NVIDIA - Display - 566.14</td><td>Driver</td><td>841.02 MB</td><td>skipped (driver)</td></tr></tbody></table>
+</div>
+<h2>Run summary</h2>
+<div class="card">
+<table><thead><tr><th>Item</th><th>Value</th></tr></thead><tbody><tr><td>Mode</td><td>Deep (14.0 days since the last deep run)</td></tr><tr><td>Space reclaimed</td><td>13.73 GB</td></tr><tr><td>Servers stopped</td><td>Palworld</td></tr><tr><td>Reboot</td><td>yes</td></tr><tr><td>Next deep run due</td><td>2026-08-10</td></tr></tbody></table>
+</div>
+</div></body></html>
+

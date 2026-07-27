@@ -1,0 +1,111 @@
+{
+  "_comment": "ServerOps maintenance settings. Paths here are the ONLY place that needs editing after the NVMe swap.",
+
+  "_paths_comment": "Leave these empty and everything lives beside the scripts, so the whole folder can be copied or moved to a new drive and still work. Set an absolute path only to put something somewhere specific - putting backups on a DIFFERENT physical drive from the servers is the one worth doing.",
+
+  "paths": {
+    "root":    "",
+    "logs":    "",
+    "reports": "",
+    "backups": "",
+    "state":   ""
+  },
+
+  "schedule": {
+    "_comment": "Deep maintenance runs automatically when this many days have passed since the last deep run. One scheduled task covers both, so they can never collide.",
+    "deepEveryDays": 14,
+    "dailyTimeLocal": "02:00"
+  },
+
+  "reboot": {
+    "_comment": "Nightly reboot. Skipped when a server has players online, unless force is true.",
+    "enabled": true,
+    "skipIfPlayersOnline": true,
+    "force": false,
+    "minUptimeHoursBeforeReboot": 6
+  },
+
+  "windowsUpdate": {
+    "_comment": "Uses the built-in Windows Update COM API, so there is no external module to install. Drivers are handled separately under 'drivers' below.",
+    "mode": "install",
+    "excludeDriverUpdates": true
+  },
+
+  "drivers": {
+    "_comment": "Driver installs run automatically every night. The safety net is restorePoint below: a checkpoint is taken BEFORE anything installs, so a bad driver is one System Restore away. Individual drivers can also be rolled back from Device Manager. BIOS and firmware are reported only and never touched - a failed flash on an always-on box is unrecoverable without a spare board.",
+    "installFromWindowsUpdate": true,
+    "installOnDeepRunOnly": false,
+    "staleAfterDays": 1095,
+    "reportBios": true
+  },
+
+  "restorePoint": {
+    "_comment": "Taken before updates or drivers are installed. This is what makes unattended installs safe rather than reckless. Windows rate-limits restore points to one per 24h by default; skipRateLimit lifts that so the nightly checkpoint is never silently skipped.",
+    "enabled": true,
+    "skipRateLimit": true,
+    "minFreeSpaceGB": 10
+  },
+
+  "backups": {
+    "_comment": "keepDaily 1 means each night's backup replaces the previous one. deepSnapshots are taken on the fortnightly run and NOT overwritten daily - they are the fallback if a save is quietly corrupted and the daily backup has already captured the damage.",
+    "keepDaily": 1,
+    "keepDeepSnapshots": 2
+  },
+
+  "briefing": {
+    "_comment": "The morning summary, regenerated after servers come back up post-reboot. openAtLogon pops it in the default browser the first time you log in each day.",
+    "enabled": true,
+    "openAtLogon": true,
+    "trendPoints": 30
+  },
+
+  "logging": {
+    "_comment": "liveLogName is a single always-current file that mirrors the run log line by line - tail it to watch an automated run in real time. trace adds per-operation detail.",
+    "liveLogName": "current.log",
+    "trace": false
+  },
+
+  "reports": {
+    "_comment": "Every run appends one compact record to reports/history.jsonl. Deep runs then compact: individual HTML reports beyond keepFullReports are deleted (their summary already lives in the history), and history entries older than rollupAfterDays collapse into one row per month. reports/history.html is the trend view; reports/latest.html is always the newest run in full.",
+    "keepFullReports": 14,
+    "rollupAfterDays": 365
+  },
+
+  "security": {
+    "runQuickScanDaily": true,
+    "runFullScanOnDeep": true,
+    "fullScanTimeoutMinutes": 240,
+    "checkFailedLogons": true,
+    "failedLogonAlertThreshold": 25,
+    "checkListeningPorts": true,
+    "checkNewAdmins": true,
+    "checkStartupChanges": true,
+    "checkDefenderExclusions": true
+  },
+
+  "cleanup": {
+    "userTempOlderThanDays": 3,
+    "windowsTempOlderThanDays": 7,
+    "recycleBinOlderThanDays": 30,
+    "crashDumpsOlderThanDays": 14,
+    "windowsUpdateCacheOlderThanDays": 14,
+    "ownLogRetentionDays": 90,
+    "deepCleanBrowserCaches": true,
+    "deepCleanSteamCaches": true,
+    "deepCleanThumbnailCache": true,
+    "deepRunComponentCleanup": true
+  },
+
+  "health": {
+    "lowDiskWarnPercent": 15,
+    "lowDiskCriticalPercent": 8,
+    "smartWarnOnAnyNonHealthy": true,
+    "eventLogLookbackHours": 26,
+    "trackDiskFreeTrend": true
+  },
+
+  "debloat": {
+    "reportOnDeepRun": true,
+    "reportPath": ""
+  }
+}
