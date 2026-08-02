@@ -74,6 +74,7 @@ $ProgressPreference    = 'SilentlyContinue'
 
 Import-Module (Join-Path $PSScriptRoot 'Modules\MaintenanceCore.psm1') -Force -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'Modules\ServerControl.psm1')   -Force -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot 'Modules\HardwareTelemetry.psm1') -Force -ErrorAction Stop
 
 # =============================================================================== setup
 
@@ -192,6 +193,9 @@ if ($Skip)  { Write-MaintLog ("Step filter: skipping {0}" -f ($Skip -join ', '))
 # boundary correctly.
 $script:DriveHealth      = New-Object System.Collections.Generic.List[object]
 $script:UpdatesInstalled = 0
+$script:Temperatures     = New-Object System.Collections.Generic.List[object]
+$script:WheaCorrected    = 0
+$script:WheaFatal        = 0
 
 # =========================================================== 1. pre-flight health
 
@@ -281,6 +285,115 @@ Invoke-MaintStep 'Physical drive health (SMART)' -Key 'smart' {
 
 $pendingReboot = Get-MaintPendingReboot
 if ($pendingReboot) { Write-MaintLog 'Windows reports a reboot is already pending.' 'WARN' }
+
+Invoke-MaintStep 'Temperatures' -Key 'temps' {
+    if ((Get-ConfigValue $cfg.temperature 'enabled' $true) -ne $true) { return }
+
+    $readings = @(Get-HardwareTemperature)
+    if ($readings.Count -eq 0) {
+        Write-MaintLog '  no temperature sources responded' 'WARN'
+        Add-MaintSection -Title 'Temperatures' -Body 'No temperature source available on this machine.' `
+            -Note 'Windows exposes no universal temperature API. Installing LibreHardwareMonitor and leaving it running with WMI enabled gives per-core CPU and GPU readings; without it, only drive temperatures and (with NVIDIA drivers) the GPU are visible.'
+        Add-MaintFinding -Title 'No temperature readings available' -Detail 'Install LibreHardwareMonitor and enable its WMI provider to trend CPU temperature. Drive and GPU readings need no extra software.' -Severity 'Info'
+        return
+    }
+
+    # Historic series per sensor, so creep is measured against this machine's own past
+    # rather than against a generic number.
+    $hist = @(Get-MaintHistory -Path (Join-Path $reportDir 'history.jsonl') | Where-Object { $_.kind -ne 'monthly' })
+    $rows = @()
+
+    foreach ($r in $readings) {
+        $sev = Get-TemperatureSeverity -Reading $r -Thresholds (Get-ConfigValue $cfg.temperature 'thresholds')
+
+        $series = @()
+        foreach ($h in $hist) {
+            $match = $null
+            if ($h.temperatures) { $match = @($h.temperatures | Where-Object { $_.name -eq $r.name }) | Select-Object -First 1 }
+            $series += $(if ($match) { [double]$match.celsius } else { $null })
+        }
+        $series += [double]$r.celsius
+
+        $creep = Get-TemperatureCreep -Series $series `
+            -RecentRuns   ([int](Get-ConfigValue $cfg.temperature 'creepRecentRuns' 7)) `
+            -BaselineRuns ([int](Get-ConfigValue $cfg.temperature 'creepBaselineRuns' 21)) `
+            -MinimumRuns  ([int](Get-ConfigValue $cfg.temperature 'creepMinimumRuns' 14))
+
+        $creepText = 'gathering baseline'
+        if ($creep.enoughData) {
+            $d = [double]$creep.deltaC
+            $creepText = if ([math]::Abs($d) -lt 0.5) { 'steady' }
+                         elseif ($d -gt 0) { '+{0} C vs baseline' -f $d }
+                         else { '{0} C vs baseline' -f $d }
+
+            $warnC = [double](Get-ConfigValue $cfg.temperature 'creepWarnC' 5)
+            $critC = [double](Get-ConfigValue $cfg.temperature 'creepCriticalC' 8)
+            if ($d -ge $critC) {
+                Add-MaintFinding -Title "$($r.name) is running $d C hotter than it was" -Detail ("Recent average {0} C against a baseline of {1} C over {2} runs. At the same workload that means restricted airflow, a failing fan, or thermal compound past its life." -f $creep.recentMean, $creep.baselineMean, $creep.runs) -Severity 'Critical'
+            } elseif ($d -ge $warnC) {
+                Add-MaintFinding -Title "$($r.name) is trending warmer" -Detail ("Up {0} C on its own baseline ({1} C to {2} C). Worth watching; if it keeps climbing, look at dust and fans." -f $d, $creep.baselineMean, $creep.recentMean) -Severity 'Warning'
+            }
+        }
+
+        if ($sev.severity -eq 'Critical') {
+            Add-MaintFinding -Title "$($r.name) is too hot: $($r.celsius) C" -Detail ("Above the critical threshold of {0} C for a {1} component." -f $sev.crit, $r.kind) -Severity 'Critical'
+        } elseif ($sev.severity -eq 'Warning') {
+            Add-MaintFinding -Title "$($r.name) is warm: $($r.celsius) C" -Detail ("Above the warning threshold of {0} C for a {1} component." -f $sev.warn, $r.kind) -Severity 'Warning'
+        }
+
+        $rows += [pscustomobject]@{
+            Component = $r.name
+            Kind      = $r.kind
+            'Temp C'  = $r.celsius
+            Status    = $sev.severity
+            Trend     = $creepText
+            Source    = $r.source
+        }
+
+        $script:Temperatures.Add([pscustomobject]@{
+            name = $r.name; kind = "$($r.kind)"; celsius = [double]$r.celsius; source = "$($r.source)"
+        })
+        Write-MaintLog ("  {0,-32} {1,5} C  {2}  [{3}]" -f $r.name, $r.celsius, $creepText, $r.source)
+    }
+
+    Add-MaintSection -Title 'Temperatures' -Body $rows -Note 'Trend compares the last few runs against this machine''s own earlier baseline. A single reading is weather; a component several degrees warmer than it was a month ago at the same workload is a fan, dust, or thermal compound.'
+}
+
+Invoke-MaintStep 'Hardware error events (WHEA)' -Key 'whea' {
+    $hours = [int](Get-ConfigValue $cfg.health 'eventLogLookbackHours' 26)
+    $whea = Get-WheaEvent -LookbackHours $hours
+
+    if (-not $whea.available) {
+        Write-MaintLog '  WHEA log unreadable (needs elevation)' 'WARN'
+        return
+    }
+
+    $script:WheaCorrected = [int]$whea.corrected
+    $script:WheaFatal     = [int]$whea.fatal
+    Write-MaintLog ("  {0} corrected, {1} fatal in the last {2}h" -f $whea.corrected, $whea.fatal, $hours)
+
+    if ($whea.fatal -gt 0) {
+        Add-MaintFinding -Title "$($whea.fatal) FATAL hardware error(s) logged" -Detail 'WHEA recorded an uncorrectable hardware error. This is CPU, memory, or PCIe level and is not a Windows problem. Check the WHEA section, and treat memory and power delivery as prime suspects.' -Severity 'Critical'
+    } elseif ($whea.corrected -gt 0) {
+        Add-MaintFinding -Title "$($whea.corrected) corrected hardware error(s) logged" -Detail 'The machine recovered, so nothing looked wrong. Corrected errors are the earliest software-visible sign of failing hardware, and a count that climbs run over run often precedes real failure by weeks. One-off entries are common and not alarming.' -Severity 'Warning'
+    }
+
+    Add-MaintSection -Title 'Hardware errors (WHEA)' `
+        -Body $(if ($whea.events.Count -gt 0) { $whea.events } else { "No WHEA events in the last $hours hours." }) `
+        -Note 'Windows Hardware Error Architecture. Corrected entries mean the hardware recovered; the number mattering more than any single event.'
+
+    $mem = Get-MemoryDiagnosticResult -LookbackDays 45
+    if ($mem) {
+        $when = $mem.when.ToString('yyyy-MM-dd HH:mm')
+        if ($mem.passed) {
+            Add-MaintSection -Title 'Memory diagnostic' -Body "Last run $when - no errors detected."
+            Write-MaintLog "  memory diagnostic $when : passed" 'OK'
+        } else {
+            Add-MaintFinding -Title 'Memory diagnostic found errors' -Detail "Run at $when. Failing RAM corrupts data silently long before it crashes anything. Test sticks individually to find the bad one." -Severity 'Critical'
+            Add-MaintSection -Title 'Memory diagnostic' -Body "Last run $when - ERRORS DETECTED."
+        }
+    }
+}
 
 # =========================================================== 2. capture player state
 
@@ -1084,6 +1197,9 @@ if (-not $WhatIfPreference) {
         findingsWarning  = @($findings | Where-Object { $_.Severity -eq 'Warning' }).Count
         criticalTitles   = @($findings | Where-Object { $_.Severity -eq 'Critical' } | ForEach-Object { $_.Title })
         diskFree         = (Get-ConfigValue $state 'diskFree' @{})
+        temperatures     = $script:Temperatures.ToArray()
+        wheaCorrected    = $script:WheaCorrected
+        wheaFatal        = $script:WheaFatal
         driveHealth      = $script:DriveHealth.ToArray()
         updatesInstalled = $script:UpdatesInstalled
         serversStopped   = @($stopped | ForEach-Object { $_.name })
@@ -1114,6 +1230,26 @@ Write-MaintLog '================================================================
 # =========================================================== 12. reboot or restart
 
 if ($willReboot) {
+
+    # The memory test runs before Windows loads, so it can only ride along with a reboot
+    # the machine was already going to do. Queued last, immediately before the restart,
+    # so nothing after this point can change its mind.
+    if ($isDeep) {
+        Invoke-MaintStep 'Queue memory diagnostic for next boot' -Key 'memtest' {
+            if ((Get-ConfigValue $cfg.memoryDiagnostic 'enabled' $true) -ne $true) {
+                Write-MaintLog '  disabled in config'
+                return
+            }
+            $mix = Get-ConfigValue $cfg.memoryDiagnostic 'testMix' 'Standard'
+            if (Request-MemoryDiagnostic -TestMix $mix -WhatIf:$WhatIfPreference) {
+                Write-MaintLog "  queued ($mix mix, single pass) - runs at the next boot, before Windows loads" 'OK'
+                Add-MaintFinding -Title 'Memory diagnostic queued' -Detail "Runs during tonight's restart, before Windows loads. On 64 GB expect it to add roughly 15-30 minutes, during which servers stay down. The result appears in tomorrow's briefing." -Severity 'Info'
+            } else {
+                Write-MaintLog '  could not queue the memory diagnostic' 'WARN'
+            }
+        }
+    }
+
     Write-MaintLog 'Rebooting in 60 seconds. Servers come back via the ServerOps boot task.' 'WARN'
     if ($PSCmdlet.ShouldProcess($env:COMPUTERNAME, 'reboot')) {
         & shutdown.exe /r /t 60 /c "ServerOps scheduled maintenance reboot" /d p:4:1

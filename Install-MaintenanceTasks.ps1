@@ -177,6 +177,86 @@ if ($openBriefing) {
     }
 }
 
+# ------------------------------------------------- protocol handler for report buttons
+
+# Registers serverops-backup: so a link in the HTML report can launch the USB backup.
+#
+# SECURITY: the command deliberately does NOT include %1. Without it, nothing from the
+# URL reaches the command line - the handler can only ever run this one script with
+# these fixed arguments. A handler that passes %1 into a shell is how a link on a web
+# page turns into arbitrary local execution; this one cannot, because there is no
+# argument to inject into.
+$usbScript = Join-Path $Root 'Copy-BackupToUsb.ps1'
+if (Test-Path -LiteralPath $usbScript) {
+    Write-Host ''
+    Write-Host '  Protocol : serverops-backup:'
+    Write-Host "  Runs     : $usbScript"
+    Write-Host '  Note     : registered under HKCU, and passes no URL content to the command line'
+
+    if ($PSCmdlet.ShouldProcess('serverops-backup:', 'register URL protocol handler')) {
+        try {
+            $base = 'HKCU:\Software\Classes\serverops-backup'
+            New-Item -Path $base -Force | Out-Null
+            Set-ItemProperty -Path $base -Name '(Default)'   -Value 'URL:ServerOps backup to USB'
+            Set-ItemProperty -Path $base -Name 'URL Protocol' -Value ''
+            New-Item -Path "$base\DefaultIcon" -Force | Out-Null
+            Set-ItemProperty -Path "$base\DefaultIcon" -Name '(Default)' -Value 'imageres.dll,-1'
+            New-Item -Path "$base\shell\open\command" -Force | Out-Null
+            Set-ItemProperty -Path "$base\shell\open\command" -Name '(Default)' `
+                -Value ('"{0}\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "{1}"' -f $env:SystemRoot, $usbScript)
+            Write-Host '  Registered.' -ForegroundColor Green
+        } catch {
+            Write-Host "  Could not register the protocol: $($_.Exception.Message)" -ForegroundColor Yellow
+            Write-Host '  The report will still show the command to copy and run by hand.' -ForegroundColor Yellow
+        }
+    }
+}
+
+# --------------------------------------------------------------------- desktop shortcuts
+
+$desktop = [Environment]::GetFolderPath('Desktop')
+if ($desktop -and (Test-Path -LiteralPath $desktop)) {
+    $shortcuts = @(
+        @{ Name = 'Performance Mode Toggle'; Script = 'Toggle-PerformanceMode.ps1'; Icon = "$env:SystemRoot\System32\powercpl.dll,0"; Desc = 'Switch between High performance and Balanced' },
+        @{ Name = 'Backup to USB';           Script = 'Copy-BackupToUsb.ps1';       Icon = "$env:SystemRoot\System32\imageres.dll,-1"; Desc = 'Move fortnightly snapshot backups to a thumb drive' },
+        @{ Name = 'Morning Briefing';        File   = 'reports\briefing.html';      Icon = "$env:SystemRoot\System32\imageres.dll,-112"; Desc = 'Open the latest maintenance briefing' }
+    )
+
+    Write-Host ''
+    Write-Host '  Desktop shortcuts:'
+    foreach ($sc in $shortcuts) {
+        $lnkPath = Join-Path $desktop ($sc.Name + '.lnk')
+        $target  = $null
+        $args    = $null
+
+        if ($sc.Script) {
+            $sp = Join-Path $Root $sc.Script
+            if (-not (Test-Path -LiteralPath $sp)) { continue }
+            $target = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+            $args   = ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $sp)
+        } else {
+            $target = Join-Path $Root $sc.File
+        }
+
+        Write-Host ("    {0}" -f $sc.Name)
+        if ($PSCmdlet.ShouldProcess($lnkPath, 'create desktop shortcut')) {
+            try {
+                $ws = New-Object -ComObject WScript.Shell
+                $lnk = $ws.CreateShortcut($lnkPath)
+                $lnk.TargetPath = $target
+                if ($args) { $lnk.Arguments = $args }
+                $lnk.WorkingDirectory = $Root
+                $lnk.Description = $sc.Desc
+                try { $lnk.IconLocation = $sc.Icon } catch { }
+                $lnk.Save()
+            } catch {
+                Write-Host ("      could not create it: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+            }
+        }
+    }
+    Write-Host '    (the toggle self-elevates when you run it)' -ForegroundColor Gray
+}
+
 # ------------------------------------------------------------------ neighbouring tasks
 
 Write-Host ''

@@ -13,6 +13,8 @@ Nothing in it is game-specific. Palworld, Minecraft, Conan and anything else are
 **Every night**
 
 - Free space with trend, SMART health on every physical disk, pending-reboot check
+- Component temperatures, with creep detection against the machine's own baseline
+- WHEA hardware error counts — the earliest software-visible sign of failing hardware
 - Gracefully stops configured servers — warn players, save, shut down, verify, escalate if it hangs
 - Backs up server save data
 - Takes a System Restore checkpoint
@@ -31,6 +33,7 @@ Nothing in it is game-specific. Palworld, Minecraft, Conan and anything else are
 - Browser, Steam and thumbnail cache purge
 - Largest-folders storage report
 - A fresh debloat candidate list
+- Queues a memory diagnostic to run during the reboot
 - Compacts old reports into a rolling history
 
 **Every morning**
@@ -73,6 +76,45 @@ Three tasks get registered:
 Servers come back at boot without anyone logging in — the logon task only opens a file that already exists.
 
 The folder is self-locating. `logs/`, `reports/` and `backups/` are created beside the scripts, so you can move the whole thing to another drive without editing anything.
+
+---
+
+## Temperatures
+
+Captured nightly, charted in the briefing, with two independent alarms.
+
+**Absolute thresholds** are per component kind, because 80 °C is unremarkable on a GPU core and alarming on a spinning disk. NVMe gets its own higher band.
+
+**Creep** compares the mean of the last 7 runs against the mean of the 21 before them. This is the one that matters for lifespan: any single reading is weather, but a component running 5 °C warmer than it was a month ago *at the same workload* is dust, a fan losing speed, or thermal compound giving up. It needs 14 runs before it will call anything, and says so until then.
+
+**On Windows and temperature, honestly:** there is no universal API. Readings come from whichever of these responds, and each is labelled with its source:
+
+| Source | Gives you | Needs |
+|---|---|---|
+| LibreHardwareMonitor / OpenHardwareMonitor via WMI | per-core CPU, GPU, board, VRM | the app running with WMI enabled |
+| `nvidia-smi` | GPU | NVIDIA drivers (already present) |
+| `MSAcpi_ThermalZoneTemperature` | a thermal zone | nothing — but it is often a chipset zone, not the CPU die |
+| `Get-StorageReliabilityCounter` | drives | nothing |
+
+Without LibreHardwareMonitor you get GPU and drive temperatures and a fuzzy or missing CPU figure. That is the platform, not this tool — which is why the ACPI fallback is labelled `acpi` rather than presented as a CPU reading.
+
+## Hardware errors and memory
+
+**WHEA** — corrected errors mean the machine recovered and nothing looked wrong, which is exactly why they are worth counting: a total that climbs run over run often precedes real failure by weeks. Fatal entries are Critical.
+
+**Memory diagnostic** — queued on the deep run and executed by the next boot, which the deep run was going to do anyway. `bcdedit /bootsequence` is consumed by that single boot and clears itself, so a queued test can never become a boot loop. Results land in the event log and surface in the next briefing.
+
+## Backups to removable media
+
+The briefing shows a card whenever a fortnightly snapshot is waiting. Plug in a drive, click, and `Copy-BackupToUsb.ps1` copies each archive to `<drive>\backups\`, **verifies it by SHA-256, and only then deletes the local copy**. Verify-then-delete is the point: a move that trusts the copy is how you end up with a corrupt archive on a thumb drive and nothing at home.
+
+The button works through a `serverops-backup:` URL protocol handler. It deliberately passes no URL content to the command line, so it can only ever run that one script with fixed arguments — there is no argument to inject into.
+
+## Power mode toggle
+
+`Toggle-PerformanceMode.ps1` flips between High performance and Balanced, with a desktop shortcut and a toast. It self-elevates.
+
+On an always-on machine, High performance holds clock and voltage up around the clock — heat and wear for no benefit while it idles. Balanced is the better resting state; flip up when you want the machine to work.
 
 ---
 

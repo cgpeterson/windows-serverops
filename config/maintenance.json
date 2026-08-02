@@ -65,6 +65,33 @@
     "trace": false
   },
 
+  "temperature": {
+    "_comment": "Captured every night and trended in the morning briefing. Windows has no universal temperature API - readings come from LibreHardwareMonitor if it is running, nvidia-smi for the GPU, ACPI thermal zones as a fallback, and storage counters for drives. Each reading is labelled with its source. Creep detection compares the mean of the last creepRecentRuns against the mean of the creepBaselineRuns before them; a component drifting warmer at the same workload is dust, a dying fan, or thermal compound giving up.",
+    "enabled": true,
+    "creepWarnC": 5,
+    "creepCriticalC": 8,
+    "creepRecentRuns": 7,
+    "creepBaselineRuns": 21,
+    "creepMinimumRuns": 14,
+    "thresholds": {
+      "CPU":   { "warn": 80, "crit": 92 },
+      "GPU":   { "warn": 80, "crit": 88 },
+      "Board": { "warn": 60, "crit": 70 },
+      "Drive": { "warn": 50, "crit": 60 }
+    }
+  },
+
+  "memoryDiagnostic": {
+    "_comment": "Queued on the deep run only, and executed by the next boot - which the deep run was already going to do. bcdedit /bootsequence is consumed by that single boot and clears itself, so a queued test cannot become a boot loop. Results land in the event log and are read back by the next run. Standard on 64 GB adds roughly 15-30 minutes to the reboot, during which servers are down.",
+    "enabled": true,
+    "testMix": "Standard"
+  },
+
+  "usbBackup": {
+    "_comment": "Puts a button in the deep-run report and the morning briefing that moves the fortnightly snapshot archives to a removable drive, verifying each by SHA-256 before deleting the local copy. Requires the serverops-backup protocol handler, registered by Install-MaintenanceTasks.ps1.",
+    "showButtonOnDeepRun": true
+  },
+
   "reports": {
     "_comment": "Every run appends one compact record to reports/history.jsonl. Deep runs then compact: individual HTML reports beyond keepFullReports are deleted (their summary already lives in the history), and history entries older than rollupAfterDays collapse into one row per month. reports/history.html is the trend view; reports/latest.html is always the newest run in full.",
     "keepFullReports": 14,

@@ -33,6 +33,7 @@ $ProgressPreference    = 'SilentlyContinue'
 
 Import-Module (Join-Path $PSScriptRoot 'Modules\MaintenanceCore.psm1') -Force -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'Modules\ServerControl.psm1')   -Force -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot 'Modules\HardwareTelemetry.psm1') -Force -ErrorAction Stop
 
 $cfg = Get-MaintConfig -Path $ConfigPath
 if (-not $cfg) { throw "Missing config at $ConfigPath" }
@@ -263,6 +264,133 @@ if ($trend.Count -gt 0) {
     $trendDrives = @($trend[-1].PSObject.Properties.Name | Where-Object { $_ -ne 'label' } | Sort-Object)
 }
 
+# ---- temperatures: now, and the trend from history
+$tempNow = @()
+$tempTrend = @()
+$tempSensors = @()
+$tempCreepNote = ''
+try {
+    $tempCfg = Get-ConfigValue $cfg 'temperature'
+    $readings = @(Get-HardwareTemperature)
+
+    # Build one series per sensor across the recorded runs, then measure creep on it.
+    $tempRuns = @($runs | Select-Object -Last $trendPoints)
+    $names = @()
+    foreach ($h in $tempRuns) {
+        if ($h.temperatures) { $names += @($h.temperatures | ForEach-Object { $_.name }) }
+    }
+    $names += @($readings | ForEach-Object { $_.name })
+    # Cap at five: the validated palette covers five adjacent series, and more lines than
+    # that on one axis stops being readable regardless of colour.
+    $tempSensors = @($names | Sort-Object -Unique | Select-Object -First 5)
+
+    foreach ($h in $tempRuns) {
+        $label = ''
+        try { $label = ([datetime]::Parse($h.timestamp)).ToString('MMM d') } catch { }
+        $point = [ordered]@{ label = $label }
+        foreach ($n in $tempSensors) {
+            $m = $null
+            if ($h.temperatures) { $m = @($h.temperatures | Where-Object { $_.name -eq $n }) | Select-Object -First 1 }
+            $point[$n] = if ($m) { [double]$m.celsius } else { $null }
+        }
+        $tempTrend += [pscustomobject]$point
+    }
+
+    # Tonight's readings are not in the history yet, so append them as the latest point.
+    if ($readings.Count -gt 0) {
+        $point = [ordered]@{ label = (Get-Date).ToString('MMM d') }
+        foreach ($n in $tempSensors) {
+            $m = @($readings | Where-Object { $_.name -eq $n }) | Select-Object -First 1
+            $point[$n] = if ($m) { [double]$m.celsius } else { $null }
+        }
+        $tempTrend += [pscustomobject]$point
+    }
+
+    $creepWarn = [double](Get-ConfigValue $tempCfg 'creepWarnC' 5)
+    $creepCrit = [double](Get-ConfigValue $tempCfg 'creepCriticalC' 8)
+    $creepy = @()
+
+    foreach ($r in $readings) {
+        $sev = Get-TemperatureSeverity -Reading $r -Thresholds (Get-ConfigValue $tempCfg 'thresholds')
+        $series = @($tempTrend | ForEach-Object { $_.($r.name) })
+        $creep = Get-TemperatureCreep -Series $series `
+            -RecentRuns   ([int](Get-ConfigValue $tempCfg 'creepRecentRuns' 7)) `
+            -BaselineRuns ([int](Get-ConfigValue $tempCfg 'creepBaselineRuns' 21)) `
+            -MinimumRuns  ([int](Get-ConfigValue $tempCfg 'creepMinimumRuns' 14))
+
+        $delta = $null
+        if ($creep.enoughData) { $delta = [double]$creep.deltaC }
+
+        $tempNow += [pscustomobject]@{
+            name = $r.name; kind = "$($r.kind)"; celsius = [double]$r.celsius
+            status = $sev.severity; warn = $sev.warn; crit = $sev.crit
+            source = "$($r.source)"; delta = $delta
+            baseline = $(if ($creep.enoughData) { $creep.baselineMean } else { $null })
+        }
+
+        if ($sev.severity -eq 'Critical') {
+            Add-Action -Severity 'critical' -Title "$($r.name) is too hot: $($r.celsius) C" `
+                -Detail ("Past the {0} C critical line for a {1} component. Check fans and airflow before this becomes a shutdown." -f $sev.crit, $r.kind) `
+                -Link 'history.html' -LinkLabel 'See the temperature trend'
+        } elseif ($sev.severity -eq 'Warning') {
+            Add-Action -Severity 'warning' -Title "$($r.name) is warm: $($r.celsius) C" `
+                -Detail ("Above the {0} C warning line for a {1} component." -f $sev.warn, $r.kind) `
+                -Link 'history.html' -LinkLabel 'See the temperature trend'
+        }
+
+        if ($null -ne $delta -and $delta -ge $creepWarn) {
+            $creepy += "$($r.name) +$delta C"
+            $sevName = if ($delta -ge $creepCrit) { 'critical' } else { 'warning' }
+            Add-Action -Severity $sevName -Title "$($r.name) is creeping up: +$delta C" `
+                -Detail ("Averaging {0} C recently against {1} C earlier, at the same workload. That is dust, a fan losing speed, or thermal compound past its life - not a workload change." -f $creep.recentMean, $creep.baselineMean) `
+                -Link 'history.html' -LinkLabel 'See the trend'
+        }
+    }
+    if ($creepy.Count -gt 0) { $tempCreepNote = ($creepy -join ', ') }
+} catch { }
+
+# ---- WHEA from the last recorded run
+if ($last) {
+    $wc = [int](Get-ConfigValue $last 'wheaCorrected' 0)
+    $wf = [int](Get-ConfigValue $last 'wheaFatal' 0)
+    if ($wf -gt 0) {
+        Add-Action -Severity 'critical' -Title "$wf fatal hardware error(s) logged overnight" `
+            -Detail 'WHEA recorded an uncorrectable error. That is CPU, memory or PCIe level, not a Windows fault. Memory and power delivery are the usual causes.' `
+            -Link 'latest.html' -LinkLabel 'See the WHEA detail'
+    } elseif ($wc -gt 0) {
+        Add-Action -Severity 'warning' -Title "$wc corrected hardware error(s) logged overnight" `
+            -Detail 'The machine recovered so nothing looked wrong. One-off entries are normal; a count that climbs run over run is the earliest warning of failing hardware.' `
+            -Link 'latest.html' -LinkLabel 'See the WHEA detail'
+    }
+}
+
+# ---- memory diagnostic result
+try {
+    $memRes = Get-MemoryDiagnosticResult -LookbackDays 45
+    if ($memRes -and -not $memRes.passed) {
+        Add-Action -Severity 'critical' -Title 'Memory diagnostic found errors' `
+            -Detail ("Run {0}. Failing RAM corrupts data silently long before it crashes anything. Test the sticks individually to find the bad one." -f $memRes.when.ToString('MMM d HH:mm'))
+    } elseif ($memRes -and $memRes.passed -and ((Get-Date) - $memRes.when).TotalHours -lt 30) {
+        Add-Action -Severity 'good' -Title 'Memory diagnostic passed overnight' `
+            -Detail ("Completed {0} with no errors across 64 GB." -f $memRes.when.ToString('HH:mm'))
+    }
+} catch { }
+
+# ---- offer the USB backup when there is a snapshot worth carrying off the machine
+try {
+    $snapshots = @(Get-ChildItem -LiteralPath $backupDir -Recurse -Filter '*_snapshot_*.zip' -File -ErrorAction SilentlyContinue |
+                   Group-Object DirectoryName |
+                   ForEach-Object { $_.Group | Sort-Object LastWriteTime -Descending | Select-Object -First 1 })
+    if ($snapshots.Count -gt 0 -and (Get-ConfigValue $cfg.usbBackup 'showButtonOnDeepRun' $true) -eq $true) {
+        $totalSize = Format-MaintSize ([double](($snapshots | Measure-Object -Property Length -Sum).Sum))
+        $newest = ($snapshots | Sort-Object LastWriteTime -Descending | Select-Object -First 1).LastWriteTime
+        Add-Action -Severity 'good' -Title "Snapshot backup ready to move off the machine" `
+            -Detail ("{0} archive(s), {1}, newest from {2}. Plug in a thumb drive and press the button - each file is hash-verified on the drive before the local copy is deleted." -f $snapshots.Count, $totalSize, $newest.ToString('MMM d')) `
+            -Link 'serverops-backup:go' -LinkLabel 'Plug in a drive, then click to move them' `
+            -Command ('& "{0}\Copy-BackupToUsb.ps1"' -f $scriptRoot)
+    }
+} catch { }
+
 # ---- severity ranking
 $rank = @{ critical = 0; serious = 1; warning = 2; good = 3 }
 $sortedActions = @($actions | Sort-Object { $rank[$_.severity] })
@@ -313,6 +441,11 @@ $payload = [ordered]@{
     links         = $links
     trend         = $trend
     trendDrives   = $trendDrives
+    tempNow       = $tempNow
+    tempTrend     = $tempTrend
+    tempSensors   = $tempSensors
+    tempCreepNote = $tempCreepNote
+    creepWarnC    = [double](Get-ConfigValue $cfg.temperature 'creepWarnC' 5)
 } | ConvertTo-Json -Depth 8 -Compress
 
 # ========================================================================== render
@@ -323,7 +456,7 @@ $css = @'
   --ink:#0b0b0b; --ink-2:#52514e; --muted:#898781;
   --grid:#e1e0d9; --axis:#c3c2b7; --ring:rgba(11,11,11,.10);
   --good:#0ca30c; --warning:#fab219; --serious:#ec835a; --critical:#d03b3b;
-  --s1:#2a78d6; --s2:#eb6834; --s1-dim:#b7d3f6; --s2-dim:#f7c9b6;
+  --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --s5:#e87ba4;
   color-scheme:light;
 }
 @media (prefers-color-scheme:dark){
@@ -331,7 +464,7 @@ $css = @'
     --surface:#1a1a19; --plane:#0d0d0d;
     --ink:#fff; --ink-2:#c3c2b7; --muted:#898781;
     --grid:#2c2c2a; --axis:#383835; --ring:rgba(255,255,255,.10);
-    --s1:#3987e5; --s2:#d95926; --s1-dim:#1c3f6b; --s2-dim:#6b2f18;
+    --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --s5:#d55181;
     color-scheme:dark;
   }
 }
@@ -390,6 +523,8 @@ td{padding:9px 13px;border-bottom:1px solid var(--grid);font-variant-numeric:tab
 tr:last-child td{border-bottom:none}
 .chart{background:var(--surface);border:1px solid var(--ring);border-radius:12px;padding:16px 18px}
 .swatch{width:11px;height:11px;border-radius:3px;flex:none;display:inline-block}
+.legend{display:flex;gap:16px;margin-bottom:10px;font-size:12.5px;color:var(--ink-2);flex-wrap:wrap}
+.legend span{display:inline-flex;align-items:center;gap:7px}
 .facet+.facet{margin-top:6px;padding-top:14px;border-top:1px solid var(--grid)}
 .facet-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:2px;flex-wrap:wrap}
 .facet-t{display:inline-flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600}
@@ -473,6 +608,99 @@ if (!D.actions.length) {
 // ---------- links
 document.getElementById('links').innerHTML = D.links.map(l=>
   `<a href="${esc(l.href)}"><div class="l">${esc(l.label)} →</div><div class="n">${esc(l.note)}</div></a>`).join('');
+
+// ---------- temperatures
+// A single shared axis is correct here and wrong for disk space: every series is the
+// same unit on a comparable range, so one scale lets you read CPU against GPU directly.
+const TSER = ['var(--s1)','var(--s2)','var(--s3)','var(--s4)','var(--s5)'];
+const tbox = document.getElementById('temps');
+const tt   = D.tempTrend || [];
+const tn   = D.tempSensors || [];
+
+if (!tn.length) {
+  tbox.innerHTML = `<div class="empty">No temperature source responded. Drive temperatures need no extra software; per-core CPU readings need LibreHardwareMonitor running with its WMI provider enabled.</div>`;
+} else if (tt.length < 2) {
+  tbox.innerHTML = `<div class="empty">Recording temperatures. The trend line needs a second night's run.</div>`;
+} else {
+  const W=980,H=280,P={t:16,r:158,b:30,l:48};
+  const vals=[].concat(...tn.map(n=>tt.map(p=>p[n]).filter(v=>v!=null)));
+  let lo=Math.min(...vals), hi=Math.max(...vals);
+  const pad=Math.max(3,(hi-lo)*0.2); lo=Math.max(0,lo-pad); hi=hi+pad;
+  const X=i=>P.l+i*(W-P.l-P.r)/Math.max(1,tt.length-1);
+  const Y=v=>P.t+(H-P.t-P.b)*(1-(v-lo)/(hi-lo||1));
+
+  let g='';
+  for(let k=0;k<=4;k++){
+    const v=lo+(hi-lo)*k/4, y=Y(v);
+    g+=`<line x1="${P.l}" y1="${y}" x2="${W-P.r}" y2="${y}" stroke="var(--grid)" stroke-width="1"/>
+        <text x="${P.l-9}" y="${y+4}" text-anchor="end" fill="var(--muted)" font-size="11">${v.toFixed(0)}°</text>`;
+  }
+  const step=Math.ceil(tt.length/7);
+  tt.forEach((p,i)=>{ if(i%step===0||i===tt.length-1)
+    g+=`<text x="${X(i)}" y="${H-9}" text-anchor="middle" fill="var(--muted)" font-size="11">${esc(p.label)}</text>`; });
+
+  // Direct labels at the line ends, nudged apart so they never overlap. These are also
+  // the relief the palette check requires: three light-mode hues sit under 3:1 against
+  // the surface, so identity must not rest on colour alone.
+  const ends=[];
+  tn.forEach((n,si)=>{
+    const d=tt.map((p,i)=>(p[n]==null?null:`${i===0?'M':'L'}${X(i)},${Y(p[n])}`)).filter(Boolean).join(' ');
+    if(!d) return;
+    g+=`<path d="${d}" fill="none" stroke="${TSER[si]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    let li=tt.length-1; while(li>0 && tt[li][n]==null) li--;
+    if(tt[li][n]!=null) ends.push({si,n,x:X(li),y:Y(tt[li][n]),v:tt[li][n]});
+  });
+  ends.sort((a,b)=>a.y-b.y);
+  for(let i=1;i<ends.length;i++){ if(ends[i].y-ends[i-1].y<14) ends[i].y=ends[i-1].y+14; }
+  ends.forEach(e=>{
+    const short = e.n.length>13 ? e.n.slice(0,12)+'…' : e.n;
+    g+=`<circle cx="${e.x}" cy="${Y(e.v)}" r="4" fill="${TSER[e.si]}" stroke="var(--surface)" stroke-width="2"/>
+        <text x="${e.x+9}" y="${e.y+4}" fill="var(--ink-2)" font-size="11.5" font-weight="600">${esc(short)} ${e.v}°</text>`;
+  });
+
+  tbox.innerHTML =
+    `<div class="legend">${tn.map((n,i)=>
+      `<span><span class="swatch" style="background:${TSER[i]}"></span>${esc(n)}</span>`).join('')}</div>
+     <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" id="tsvg">
+       ${g}<line class="cross" x1="0" y1="${P.t}" x2="0" y2="${H-P.b}" stroke="var(--axis)" stroke-width="1" opacity="0"/>
+     </svg>`;
+
+  const tsvg=document.getElementById('tsvg'), tcross=tsvg.querySelector('.cross'), tip2=document.getElementById('tip');
+  tsvg.addEventListener('mousemove',e=>{
+    const r=tsvg.getBoundingClientRect(), sx=(e.clientX-r.left)*W/r.width;
+    let i=Math.round((sx-P.l)/((W-P.l-P.r)/Math.max(1,tt.length-1)));
+    i=Math.max(0,Math.min(tt.length-1,i));
+    tcross.setAttribute('x1',X(i)); tcross.setAttribute('x2',X(i)); tcross.setAttribute('opacity','1');
+    tip2.innerHTML=`<b>${esc(tt[i].label)}</b><br>`+tn.map((n,si)=>
+      `<span style="color:${TSER[si]}">●</span> ${esc(n)} ${tt[i][n]!=null?tt[i][n]+' °C':'—'}`).join('<br>');
+    tip2.style.left=Math.min(window.innerWidth-230,e.clientX+14)+'px';
+    tip2.style.top=(e.clientY-10)+'px'; tip2.style.opacity='1';
+  });
+  tsvg.addEventListener('mouseleave',()=>{tcross.setAttribute('opacity','0');tip2.style.opacity='0';});
+}
+
+// Table view: the second half of the relief rule, and the fastest way to read status.
+const ttable=document.getElementById('temptable');
+if ((D.tempNow||[]).length) {
+  ttable.innerHTML = `<table><thead><tr><th>Component</th><th>Type</th><th>Now</th><th>Status</th><th>Vs baseline</th><th>Source</th></tr></thead><tbody>`
+   + D.tempNow.map(t=>{
+       const col = t.status==='Critical'?'var(--critical)':t.status==='Warning'?'var(--warning)':'inherit';
+       const ic  = t.status==='Critical'?'✕ ':t.status==='Warning'?'⚠ ':'✓ ';
+       let dtxt='<span style="color:var(--muted)">building baseline</span>';
+       if (t.delta!=null) {
+         const a=Math.abs(t.delta), warn=D.creepWarnC||5;
+         dtxt = a < 1.5      ? '<span style="color:var(--muted)">steady</span>'
+              : t.delta>0    ? (t.delta>=warn
+                                 ? `<span style="color:var(--serious)">+${t.delta}° warmer</span>`
+                                 : `<span style="color:var(--ink-2)">+${t.delta}°</span>`)
+              :                `<span style="color:var(--good)">${t.delta}° cooler</span>`;
+       }
+       return `<tr><td>${esc(t.name)}</td><td>${esc(t.kind)}</td>
+         <td><b>${esc(t.celsius)} °C</b></td>
+         <td style="color:${col};font-weight:${t.status==='OK'?400:600}">${ic}${esc(t.status)}</td>
+         <td>${dtxt}</td><td style="color:var(--muted)">${esc(t.source)}</td></tr>`;
+     }).join('') + `</tbody></table>`;
+} else { ttable.innerHTML=''; }
 
 // ---------- drive table
 const dt = document.getElementById('drives');
@@ -597,6 +825,10 @@ $html = @"
 
   <h2>Free space over recent runs</h2>
   <div class="chart" id="trend"></div>
+
+  <h2>Temperatures</h2>
+  <div class="chart" id="temps"></div>
+  <div id="temptable" style="margin-top:12px"></div>
 
   <h2>Drive health</h2>
   <div id="drives"></div>
