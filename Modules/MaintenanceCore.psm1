@@ -16,6 +16,7 @@ $script:Sections     = New-Object System.Collections.Generic.List[object]
 $script:Findings     = New-Object System.Collections.Generic.List[object]
 $script:FreedBytes   = 0.0
 $script:RunMode      = 'Daily'
+$script:ActiveLockPath = $null
 $script:StartTime    = Get-Date
 
 # ------------------------------------------------------------------------------ config
@@ -138,6 +139,114 @@ function Write-MaintLog {
     }
 }
 
+function Set-MaintenanceLock {
+    <#
+    .SYNOPSIS
+        Declares that maintenance owns the servers right now.
+    .DESCRIPTION
+        External watchdogs poll for a missing server process and restart it. During
+        maintenance the process is missing ON PURPOSE, and a watchdog that does not know
+        that will restart the server mid-backup and leave it running into the reboot.
+
+        This lock is the signal. It is a file rather than a mutex so that a separate
+        process, started at a different time by a different account, can see it.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][string]$Path, [string]$Reason = 'maintenance')
+
+    if (-not $PSCmdlet.ShouldProcess($Path, 'take maintenance lock')) { return }
+    try {
+        $dir = Split-Path -Path $Path -Parent
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+        [pscustomobject]@{
+            taken   = (Get-Date).ToString('o')
+            pid     = $PID
+            reason  = $Reason
+            machine = $env:COMPUTERNAME
+        } | ConvertTo-Json -Compress | Set-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop
+        $script:ActiveLockPath = $Path
+        Write-MaintLog "Maintenance lock taken: $Path" 'INFO'
+    } catch {
+        Write-MaintLog "Could not take the maintenance lock: $($_.Exception.Message)" 'WARN'
+    }
+}
+
+function Update-MaintenanceLock {
+    <#
+    .SYNOPSIS
+        Touches the active lock so it stays fresh while the run is alive.
+    .DESCRIPTION
+        The lock is read by age, so a one-shot write is a promise with an expiry date -
+        and a full antivirus scan across a few terabytes outlives any sane expiry. Once
+        it lapses, a watchdog concludes the missing server is a crash and restarts it
+        mid-maintenance, which is precisely what the lock exists to prevent.
+
+        Refreshing on every step and every heartbeat makes the staleness window mean
+        what it should: "no sign of life from maintenance in N minutes", not "maintenance
+        started more than N minutes ago".
+    #>
+    [CmdletBinding()]
+    param([string]$Path)
+    if (-not $Path) { $Path = $script:ActiveLockPath }
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
+    try { (Get-Item -LiteralPath $Path).LastWriteTime = Get-Date } catch { }
+}
+
+function Remove-MaintenanceLock {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    if (-not $PSCmdlet.ShouldProcess($Path, 'release maintenance lock')) { return }
+    try {
+        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+        $script:ActiveLockPath = $null
+        Write-MaintLog 'Maintenance lock released.' 'INFO'
+    } catch {
+        Write-MaintLog "Could not release the maintenance lock: $($_.Exception.Message)" 'WARN'
+    }
+}
+
+function Test-MaintenanceLock {
+    <#
+    .SYNOPSIS
+        True when maintenance currently owns the servers.
+    .PARAMETER MaxAgeMinutes
+        A lock older than this is treated as stale and ignored. Without this, a run that
+        died before releasing its lock would silently disable the watchdog forever -
+        trading one failure mode for a worse, quieter one.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [int]$MaxAgeMinutes = 90
+    )
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    try {
+        $age = ((Get-Date) - (Get-Item -LiteralPath $Path).LastWriteTime).TotalMinutes
+        return ($age -lt $MaxAgeMinutes)
+    } catch { return $false }
+}
+
+function Get-MaintShadowUsage {
+    <#
+    .SYNOPSIS
+        How much disk System Restore is currently holding, and its ceiling.
+    #>
+    [CmdletBinding()]
+    param()
+    try {
+        $ss = Get-CimInstance Win32_ShadowStorage -ErrorAction Stop | Select-Object -First 1
+        if (-not $ss) { return $null }
+        return @{
+            Used      = [double]$ss.UsedSpace
+            Allocated = [double]$ss.AllocatedSpace
+            Max       = [double]$ss.MaxSpace
+        }
+    } catch { return $null }
+}
+
 function New-MaintRestorePoint {
     <#
     .SYNOPSIS
@@ -150,7 +259,8 @@ function New-MaintRestorePoint {
     param(
         [string]$Description = 'ServerOps maintenance',
         [switch]$SkipRateLimit,
-        [double]$MinFreeSpaceGB = 10
+        [double]$MinFreeSpaceGB = 10,
+        [double]$MaxShadowStorageGB = 10
     )
 
     # A restore point on a nearly-full disk either fails or evicts the older points
@@ -166,6 +276,25 @@ function New-MaintRestorePoint {
     } catch { }
 
     if (-not $PSCmdlet.ShouldProcess($env:COMPUTERNAME, 'create system restore point')) { return $false }
+
+    # Bound how much disk restore points may ever consume. Without a cap, a nightly
+    # checkpoint on a small system drive quietly eats the free space it depends on -
+    # and a restore point you cannot create because the disk is full is worth nothing.
+    # Resizing also evicts older shadow copies immediately to fit the new ceiling.
+    if ($MaxShadowStorageGB -gt 0) {
+        try {
+            $before = Get-MaintShadowUsage
+            & vssadmin.exe resize shadowstorage /for="$env:SystemDrive" /on="$env:SystemDrive" /maxsize=${MaxShadowStorageGB}GB 2>&1 | Out-Null
+            $after = Get-MaintShadowUsage
+            if ($before -and $after) {
+                Write-MaintLog ("  restore point storage capped at {0} GB (was using {1}, now {2})" -f $MaxShadowStorageGB, (Format-MaintSize $before.Used), (Format-MaintSize $after.Used))
+            } else {
+                Write-MaintLog "  restore point storage capped at $MaxShadowStorageGB GB"
+            }
+        } catch {
+            Write-MaintLog "  could not cap restore point storage: $($_.Exception.Message)" 'WARN'
+        }
+    }
 
     try {
         if ($SkipRateLimit) {
@@ -290,6 +419,13 @@ function Invoke-MaintStep {
         return $true
     }
 
+    # Set here, not just in the caller: preference variables do NOT flow from a script
+    # into a module's scope, so a cmdlet called from inside this function still draws
+    # its own progress bar unless the module suppresses it too. That is what paints
+    # Defender's scanning banner over the log.
+    $ProgressPreference = 'SilentlyContinue'
+    Update-MaintenanceLock
+
     Write-MaintLog "--- $Name" 'STEP'
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
@@ -303,6 +439,84 @@ function Invoke-MaintStep {
         Add-MaintFinding -Title "Step failed: $Name" -Detail $_.Exception.Message -Severity 'Warning'
         return $false
     }
+}
+
+function Invoke-MaintLongOperation {
+    <#
+    .SYNOPSIS
+        Runs something slow while proving it is still alive.
+    .DESCRIPTION
+        A full antivirus scan, SFC, or DISM can run for an hour with no output at all.
+        Silence for that long is indistinguishable from a hang, and the natural response
+        to a hang is to kill it - which is how a half-finished DISM run happens.
+
+        So the work goes into a background job and this polls it, logging elapsed time
+        at a steady interval. An optional probe adds live detail from the current
+        session, which is how the antivirus step can say the scan really is running
+        rather than just that time is passing.
+    .PARAMETER TimeoutMinutes
+        Zero means wait indefinitely. Otherwise the job is stopped and the caller told.
+    .OUTPUTS
+        Whatever the scriptblock produced. $null if it timed out.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Label,
+        [Parameter(Mandatory)][scriptblock]$Action,
+        [int]$HeartbeatSeconds = 60,
+        # 0 means wait indefinitely. A fractional value binds to 0 on an [int], which
+        # would silently turn a short limit into no limit, so anything that rounds to
+        # zero from a non-zero request is rejected rather than quietly ignored.
+        [double]$TimeoutMinutes = 0,
+        [scriptblock]$StatusProbe
+    )
+
+    if ($TimeoutMinutes -lt 0) { throw "TimeoutMinutes cannot be negative (got $TimeoutMinutes)." }
+    if ($HeartbeatSeconds -lt 1) { $HeartbeatSeconds = 1 }
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $job = $null
+    try {
+        $job = Start-Job -ScriptBlock $Action -ErrorAction Stop
+    } catch {
+        Write-MaintLog "    could not start '$Label' as a job: $($_.Exception.Message)" 'WARN'
+        Write-MaintLog '    running it inline instead - no progress will be shown until it finishes' 'WARN'
+        return (& $Action)
+    }
+
+    Write-MaintLog "    $Label started; progress every $HeartbeatSeconds s"
+
+    while ($true) {
+        $done = Wait-Job -Job $job -Timeout $HeartbeatSeconds -ErrorAction SilentlyContinue
+        if ($done) { break }
+
+        $mins = [math]::Round($sw.Elapsed.TotalMinutes, 1)
+        $extra = ''
+        if ($StatusProbe) {
+            try {
+                $p = & $StatusProbe
+                if ($p) { $extra = " - $p" }
+            } catch { }
+        }
+        Update-MaintenanceLock
+        Write-MaintLog ("    still running: {0} min elapsed{1}" -f $mins, $extra)
+
+        if ($TimeoutMinutes -gt 0 -and $sw.Elapsed.TotalMinutes -ge $TimeoutMinutes) {
+            Write-MaintLog "    '$Label' passed its $TimeoutMinutes minute limit. Stopping it." 'WARN'
+            Add-MaintFinding -Title "$Label timed out" -Detail "Stopped after $TimeoutMinutes minutes so the rest of maintenance could finish. On a slow or very full disk this can be normal; raise the limit in maintenance.json if it recurs." -Severity 'Warning'
+            try { Stop-Job -Job $job -ErrorAction SilentlyContinue } catch { }
+            try { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch { }
+            $sw.Stop()
+            return $null
+        }
+    }
+
+    $sw.Stop()
+    $out = $null
+    try { $out = Receive-Job -Job $job -ErrorAction SilentlyContinue } catch { }
+    try { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch { }
+    Write-MaintLog ("    $Label finished in {0:N1} min" -f $sw.Elapsed.TotalMinutes) 'OK'
+    return $out
 }
 
 function ConvertTo-MaintHtmlText {
@@ -330,7 +544,17 @@ function ConvertTo-MaintHtml {
         return '<pre>' + (ConvertTo-MaintHtmlText $Body) + '</pre>'
     }
 
-    $items = @($Body)
+    # NOT @($Body). PowerShell's array subexpression routes a generic collection through
+    # the non-generic ICollection.CopyTo, which throws "Argument types do not match" on a
+    # List[object] no matter what it holds. Callers legitimately build sections with a
+    # List, so enumerate by hand and never trip over the container type.
+    $items = @()
+    if ($Body -is [System.Collections.IEnumerable] -and $Body -isnot [string]) {
+        foreach ($x in $Body) { $items += , $x }
+    } else {
+        $items = , $Body
+    }
+
     if ($items.Count -eq 0) { return '<p class="muted">Nothing to report.</p>' }
 
     if ($items[0] -is [string]) {

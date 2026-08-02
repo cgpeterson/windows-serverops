@@ -22,7 +22,7 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [string] $TaskName       = 'Palworld Watchdog',
-    [string] $WatchdogScript = 'C:\ServerOps\palworld\Palworld-Watchdog.ps1',
+    [string] $WatchdogScript = 'C:\PalServerTools\Palworld-Watchdog.ps1',
 
     # Used to locate the existing restart task. Matched against task action arguments.
     [string] $RestartScriptName = 'Restart-PalServer.ps1',
@@ -169,7 +169,7 @@ if ($PSCmdlet.ShouldProcess($TaskName, 'register scheduled task')) {
     if ($StartNow) {
         try {
             Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-            Write-Host 'Started. Watch C:\ServerOps\palworld\watchdog.log for the first poll.' -ForegroundColor Green
+            Write-Host 'Started. Watch C:\PalServerTools\watchdog.log for the first poll.' -ForegroundColor Green
         } catch {
             Write-Host "Could not start it: $($_.Exception.Message)" -ForegroundColor Red
         }

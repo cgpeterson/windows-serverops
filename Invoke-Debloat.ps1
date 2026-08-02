@@ -44,13 +44,22 @@
 
 [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
 param(
-    [string]$ReportPath = (Join-Path $PSScriptRoot 'reports\debloat-candidates.csv'),
+    [string]$ReportPath,
     [switch]$Interactive,
     [switch]$Force,
     [switch]$NoRestorePoint,
     [int]$UninstallTimeoutSeconds = 600,
-    [string]$LogPath = (Join-Path $PSScriptRoot 'logs\debloat.log')
+    [string]$LogPath
 )
+# --- $PSScriptRoot-based defaults ------------------------------------------------
+# Resolved here rather than in param(): Windows PowerShell 5.1 binds parameter
+# defaults before $PSScriptRoot exists when this script is launched via
+# `powershell.exe -File`, which made these blow up at binding time (and silently
+# killed the scheduled tasks). Doing it in the body behaves the same under -File,
+# -Command and dot-sourcing.
+if ([string]::IsNullOrEmpty($ReportPath)) { $ReportPath = (Join-Path $PSScriptRoot 'reports\debloat-candidates.csv') }
+if ([string]::IsNullOrEmpty($LogPath)) { $LogPath = (Join-Path $PSScriptRoot 'logs\debloat.log') }
+
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference    = 'SilentlyContinue'
@@ -62,16 +71,43 @@ $ProgressPreference    = 'SilentlyContinue'
 # still stands between a typo and an unbootable machine. Do not "refactor" it into a
 # shared file.
 $HardProtectedAppx = @(
+    # Store, installer, runtimes
     'Microsoft\.WindowsStore', 'Microsoft\.StorePurchaseApp', 'Microsoft\.DesktopAppInstaller',
-    'Microsoft\.VCLibs', 'Microsoft\.NET\.', 'Microsoft\.UI\.Xaml', 'Microsoft\.WindowsAppRuntime',
-    'Microsoft\.SecHealthUI', 'Microsoft\.Windows\.ShellExperienceHost',
-    'Microsoft\.Windows\.StartMenuExperienceHost', 'Microsoft\.Windows\.Search',
-    'Microsoft\.Windows\.immersivecontrolpanel', 'Microsoft\.Windows\.CloudExperienceHost',
-    'Microsoft\.Windows\.ContentDeliveryManager', 'Microsoft\.AAD\.BrokerPlugin',
-    'Microsoft\.AccountsControl', 'Microsoft\.CredDialogHost', 'Microsoft\.LockApp',
-    'Microsoft\.ECApp', 'Microsoft\.Win32WebViewHost', 'Microsoft\.XboxIdentityProvider',
-    'Microsoft\.MicrosoftEdge', 'Microsoft\.Edge', 'MicrosoftWindows\.Client',
-    'Microsoft\.WindowsTerminal', 'Microsoft\.PowerShell', 'Windows\.CBSPreview'
+    'Microsoft\.VCLibs', 'Microsoft\.NET\.', 'Microsoft\.UI\.Xaml',
+    'Microsoft\.WindowsAppRuntime', 'MicrosoftCorporationII\.WinAppRuntime',
+    'Microsoft\.WidgetsPlatformRuntime',
+    # Security and sign-in
+    'Microsoft\.SecHealthUI', 'Microsoft\.Windows\.Apprep', 'Microsoft\.BioEnrollment',
+    'Microsoft\.AAD\.BrokerPlugin', 'Microsoft\.AccountsControl', 'Microsoft\.CredDialogHost',
+    'Microsoft\.LockApp', 'Microsoft\.ECApp', 'Microsoft\.Win32WebViewHost',
+    'Microsoft\.XboxIdentityProvider',
+    # Shell and settings - immersivecontrolpanel IS the Settings app
+    'Microsoft\.Windows\.ShellExperienceHost', 'Microsoft\.Windows\.StartMenuExperienceHost',
+    'Microsoft\.Windows\.Search', 'immersivecontrolpanel', 'Microsoft\.StartExperiencesApp',
+    'Microsoft\.Windows\.CloudExperienceHost', 'Microsoft\.Windows\.ContentDeliveryManager',
+    'Microsoft\.Windows\.CapturePicker', 'Microsoft\.Windows\.PinningConfirmationDialog',
+    'Microsoft\.Windows\.PrintQueueActionCenter', 'Windows\.PrintDialog',
+    'Microsoft\.Windows\.XGpuEjectDialog', 'Microsoft\.AsyncTextService',
+    'Microsoft\.Ink\.', 'Microsoft\.ApplicationCompatibilityEnhancements',
+    'Microsoft\.Windows\.OOBENetwork',
+    # Accessibility
+    'Microsoft\.Windows\.NarratorQuickStart', 'Microsoft\.Windows\.ParentalControls',
+    # Codecs
+    'VideoExtension', 'ImageExtension', 'MediaExtensions', 'WebMediaExtensions',
+    # Browser engine
+    'Microsoft\.MicrosoftEdge', 'Microsoft\.Edge', 'MicrosoftEdge',
+    # Platform packages Windows services itself
+    'MicrosoftWindows\.Client', 'MicrosoftWindows\.UndockedDevKit', 'Windows\.CBSPreview',
+    '^MicrosoftWindows\.\d+\.', '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-',
+    'MicrosoftWindows\.CrossDevice', 'Microsoft\.OfficePushNotificationUtility',
+    'Microsoft\.Office\.ActionsServer', 'Microsoft\.XboxGameCallableUI',
+    'Microsoft\.GamingServices', '^aimgr$', '^MdOdr',
+    # Shell tooling
+    'Microsoft\.WindowsTerminal', 'Microsoft\.Winget', 'Microsoft\.PowerShell',
+    # Hardware vendor control panels
+    '^NVIDIACorp\.', '^AdvancedMicroDevices', '^IntelCorporation', 'RealtekSemiconductor',
+    # WSL - Docker depends on it
+    'WindowsSubsystemForLinux', 'WindowsSubsystemForAndroid'
 )
 $HardProtectedWin32 = @(
     'driver', 'redistributable', 'runtime', 'Visual C\+\+', '\.NET', 'Windows SDK',
@@ -276,7 +312,14 @@ foreach ($item in $safe) {
                 $uninstall = $item.UninstallString
                 if (-not $uninstall) { $status = 'no uninstaller'; $detail = 'no UninstallString in the report'; break }
 
-                if ($uninstall -match 'MsiExec(\.exe)?\s*.*?(\{[0-9A-Fa-f\-]{36}\})') {
+                if ($uninstall -match 'steam://uninstall/(\d+)') {
+                    # Steam owns its own titles. Handing this to Steam is the only route
+                    # that also frees the disk space and updates Steam's own library view.
+                    $code = Invoke-Uninstaller -FilePath 'cmd.exe' -Arguments "/c start `"`" `"$uninstall`""
+                    $status = 'handed to Steam'
+                    $detail = 'Steam shows its own confirmation prompt'
+                }
+                elseif ($uninstall -match 'MsiExec(\.exe)?\s*.*?(\{[0-9A-Fa-f\-]{36}\})') {
                     $guid = $Matches[2]
                     $code = Invoke-Uninstaller -FilePath 'msiexec.exe' -Arguments "/x $guid /qn /norestart"
                     if ($code -eq 0 -or $code -eq 3010 -or $code -eq 1605) {

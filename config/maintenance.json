@@ -40,10 +40,11 @@
   },
 
   "restorePoint": {
-    "_comment": "Taken before updates or drivers are installed. This is what makes unattended installs safe rather than reckless. Windows rate-limits restore points to one per 24h by default; skipRateLimit lifts that so the nightly checkpoint is never silently skipped.",
+    "_comment": "Taken before updates or drivers are installed, so a bad one is a rollback away. Two settings keep it from becoming the problem it is meant to solve. skipRateLimit is FALSE on purpose: Windows allows one restore point per 24h, and defeating that means a nightly run creates one every night until they fill the system drive. maxShadowStorageGB is a hard ceiling on everything System Restore holds - resizing evicts older points immediately to fit, so this can never grow without bound.",
     "enabled": true,
-    "skipRateLimit": true,
-    "minFreeSpaceGB": 10
+    "skipRateLimit": false,
+    "minFreeSpaceGB": 10,
+    "maxShadowStorageGB": 10
   },
 
   "backups": {
@@ -62,7 +63,35 @@
   "logging": {
     "_comment": "liveLogName is a single always-current file that mirrors the run log line by line - tail it to watch an automated run in real time. trace adds per-operation detail.",
     "liveLogName": "current.log",
-    "trace": false
+    "trace": false,
+    "heartbeatSeconds": 60
+  },
+
+  "temperature": {
+    "_comment": "Captured every night and trended in the morning briefing. Windows has no universal temperature API - readings come from LibreHardwareMonitor if it is running, nvidia-smi for the GPU, ACPI thermal zones as a fallback, and storage counters for drives. Each reading is labelled with its source. Creep detection compares the mean of the last creepRecentRuns against the mean of the creepBaselineRuns before them; a component drifting warmer at the same workload is dust, a dying fan, or thermal compound giving up.",
+    "enabled": true,
+    "creepWarnC": 5,
+    "creepCriticalC": 8,
+    "creepRecentRuns": 7,
+    "creepBaselineRuns": 21,
+    "creepMinimumRuns": 14,
+    "thresholds": {
+      "CPU":   { "warn": 80, "crit": 92 },
+      "GPU":   { "warn": 80, "crit": 88 },
+      "Board": { "warn": 60, "crit": 70 },
+      "Drive": { "warn": 50, "crit": 60 }
+    }
+  },
+
+  "memoryDiagnostic": {
+    "_comment": "Queued on the deep run only, and executed by the next boot - which the deep run was already going to do. bcdedit /bootsequence is consumed by that single boot and clears itself, so a queued test cannot become a boot loop. Results land in the event log and are read back by the next run. Standard on 64 GB adds roughly 15-30 minutes to the reboot, during which servers are down.",
+    "enabled": true,
+    "testMix": "Standard"
+  },
+
+  "usbBackup": {
+    "_comment": "Puts a button in the deep-run report and the morning briefing that moves the fortnightly snapshot archives to a removable drive, verifying each by SHA-256 before deleting the local copy. Requires the serverops-backup protocol handler, registered by Install-MaintenanceTasks.ps1.",
+    "showButtonOnDeepRun": true
   },
 
   "reports": {
@@ -100,12 +129,17 @@
     "lowDiskWarnPercent": 15,
     "lowDiskCriticalPercent": 8,
     "smartWarnOnAnyNonHealthy": true,
+    "_optimize_comment": "Defrag is the heaviest sustained load a mechanical disk can be given. Running it on one that already reports problems is how a marginal drive becomes a dead one, so it is skipped and flagged. TRIM on an unhealthy SSD is cheap and still runs.",
+    "skipOptimizeOnUnhealthyDrives": true,
     "eventLogLookbackHours": 26,
     "trackDiskFreeTrend": true
   },
 
   "debloat": {
     "reportOnDeepRun": true,
-    "reportPath": ""
+    "reportPath": "",
+    "_comment_policy": "Balanced = no launch record means keep. Aggressive = no launch record means remove, except dev tooling, games in the play window, hardware control panels, and named keeps.",
+    "policy": "Aggressive",
+    "unusedAfterDays": 14
   }
 }

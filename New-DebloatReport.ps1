@@ -20,30 +20,92 @@
          to KEEP. Both work.
       4. Run Invoke-Debloat.ps1 against the edited file.
 
-    The Decision column is pre-filled: REMOVE only where removal is well understood and
-    low risk, KEEP for everything else. So if you delete nothing and just run the apply
-    script, you get the conservative outcome rather than a scorched machine.
+    The Decision column is pre-filled. Which way it leans is the -Policy parameter:
+
+      Balanced (default)
+        REMOVE only where removal is well understood and low risk; KEEP for everything
+        else, including anything with no launch record at all. Delete nothing, run the
+        apply script, and you get a conservative outcome rather than a scorched machine.
+
+      Aggressive
+        The default inverts. Every row is a removal candidate unless it ran inside
+        -UnusedAfterDays, is part of the software-engineering toolchain, is a game you
+        still play, is the control panel for hardware you own, or is named on the keep
+        list. Store apps carry no launch record at all, so under this policy they are
+        removed rather than kept. Reinstallable software is not precious; disk space and
+        attack surface are.
+
+    Under either policy the protected list is absolute, and the server veto still runs
+    last so nothing a configured, enabled game server depends on can be marked REMOVE.
 
 .PARAMETER OutputPath
     Where the CSV goes.
 
 .PARAMETER UnusedAfterDays
-    A program not run in this many days is flagged as unused. Default 120.
+    A program not run in this many days is flagged as unused. Default 14.
+
+.PARAMETER Policy
+    Balanced (default) or Aggressive. See above.
+
+.PARAMETER AlwaysKeep
+    Regex patterns matched against the display name. Forces KEEP, beating every heuristic.
+
+.PARAMETER AlwaysRemove
+    Regex patterns matched against the display name. Forces REMOVE, beating every
+    heuristic except the server veto.
 
 .PARAMETER Quiet
     Suppress the console table.
 
 .EXAMPLE
     .\New-DebloatReport.ps1
-    .\New-DebloatReport.ps1 -OutputPath C:\ServerOps\reports\debloat-candidates.csv -UnusedAfterDays 90
+
+.EXAMPLE
+    .\New-DebloatReport.ps1 -Policy Aggressive
+
+.EXAMPLE
+    .\New-DebloatReport.ps1 -Policy Aggressive -AlwaysKeep 'Spotify','Photoshop 2026'
 #>
 
 [CmdletBinding()]
 param(
-    [string]$OutputPath = (Join-Path $PSScriptRoot 'reports\debloat-candidates.csv'),
-    [int]$UnusedAfterDays = 120,
+    [string]$OutputPath,
+    # Positive evidence of non-use for this long pre-marks a row REMOVE. Only applies
+    # where a real last-run time exists; no evidence is never treated as evidence.
+    [int]$UnusedAfterDays = 14,
+
+    # Superseded builds sitting beside a newer one are pre-marked REMOVE too.
+    [switch]$KeepSuperseded,
+
+    # Balanced   : no usage record means KEEP. Absence of evidence is not evidence.
+    # Aggressive : no usage record means REMOVE. Everything is a removal candidate
+    #              unless it was used inside -UnusedAfterDays, is part of the
+    #              software-engineering toolchain, is a game you still play, or is
+    #              on the short keep list below. Reinstallable software is not
+    #              precious; disk space and attack surface are.
+    [ValidateSet('Balanced', 'Aggressive')]
+    [string]$Policy = 'Balanced',
+
+    # Escape hatches, matched as regex against DisplayName. AlwaysKeep beats every
+    # heuristic; AlwaysRemove beats every heuristic except the server veto, which is
+    # always last (edit the CSV by hand to override that one).
+    [string[]]$AlwaysKeep   = @(),
+    [string[]]$AlwaysRemove = @(),
+
+    # Used to veto anything a configured game server depends on.
+    [string]$ServersConfigPath,
+
     [switch]$Quiet
 )
+# --- $PSScriptRoot-based defaults ------------------------------------------------
+# Resolved here rather than in param(): Windows PowerShell 5.1 binds parameter
+# defaults before $PSScriptRoot exists when this script is launched via
+# `powershell.exe -File`, which made these blow up at binding time (and silently
+# killed the scheduled tasks). Doing it in the body behaves the same under -File,
+# -Command and dot-sourcing.
+if ([string]::IsNullOrEmpty($OutputPath)) { $OutputPath = (Join-Path $PSScriptRoot 'reports\debloat-candidates.csv') }
+if ([string]::IsNullOrEmpty($ServersConfigPath)) { $ServersConfigPath = (Join-Path $PSScriptRoot 'config\servers.json') }
+
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference    = 'SilentlyContinue'
@@ -54,42 +116,57 @@ $ProgressPreference    = 'SilentlyContinue'
 # UI. They are filtered out before the CSV is written, and Invoke-Debloat re-checks this
 # same list independently.
 $ProtectedAppxPatterns = @(
-    'Microsoft\.WindowsStore'
-    'Microsoft\.StorePurchaseApp'
-    'Microsoft\.DesktopAppInstaller'
-    'Microsoft\.VCLibs'
-    'Microsoft\.NET\.'
-    'Microsoft\.UI\.Xaml'
-    'Microsoft\.WindowsAppRuntime'
-    'Microsoft\.SecHealthUI'
-    'Microsoft\.Windows\.ShellExperienceHost'
-    'Microsoft\.Windows\.StartMenuExperienceHost'
-    'Microsoft\.Windows\.Search'
-    'Microsoft\.Windows\.immersivecontrolpanel'
-    'Microsoft\.Windows\.CloudExperienceHost'
-    'Microsoft\.Windows\.ContentDeliveryManager'
-    'Microsoft\.Windows\.PeopleExperienceHost'
-    'Microsoft\.Windows\.OOBENetworkConnectionFlow'
-    'Microsoft\.AAD\.BrokerPlugin'
-    'Microsoft\.AccountsControl'
-    'Microsoft\.CredDialogHost'
-    'Microsoft\.LockApp'
-    'Microsoft\.ECApp'
-    'Microsoft\.Win32WebViewHost'
-    'Microsoft\.XboxIdentityProvider'      # auth dependency; removal causes odd crashes
-    'Microsoft\.WebpImageExtension'
-    'Microsoft\.HEIFImageExtension'
-    'Microsoft\.VP9VideoExtensions'
-    'Microsoft\.WebMediaExtensions'
-    'Microsoft\.RawImageExtension'
-    'Microsoft\.MicrosoftEdge'
-    'Microsoft\.Edge'
-    'MicrosoftWindows\.Client'
-    'MicrosoftWindows\.UndockedDevKit'
+    # Store, installer, runtimes
+    'Microsoft\.WindowsStore', 'Microsoft\.StorePurchaseApp', 'Microsoft\.DesktopAppInstaller'
+    'Microsoft\.VCLibs', 'Microsoft\.NET\.', 'Microsoft\.UI\.Xaml'
+    'Microsoft\.WindowsAppRuntime', 'MicrosoftCorporationII\.WinAppRuntime'
+    'Microsoft\.WidgetsPlatformRuntime', 'Microsoft\.Services\.Store\.Engagement'
+
+    # Security and sign-in. Removing any of these degrades protection silently.
+    'Microsoft\.SecHealthUI', 'Microsoft\.Windows\.Apprep', 'Microsoft\.BioEnrollment'
+    'Microsoft\.AAD\.BrokerPlugin', 'Microsoft\.AccountsControl', 'Microsoft\.CredDialogHost'
+    'Microsoft\.LockApp', 'Microsoft\.ECApp', 'Microsoft\.Win32WebViewHost'
+    'Microsoft\.XboxIdentityProvider'
+
+    # Shell and settings. immersivecontrolpanel IS the Settings app.
+    'Microsoft\.Windows\.ShellExperienceHost', 'Microsoft\.Windows\.StartMenuExperienceHost'
+    'Microsoft\.Windows\.Search', 'immersivecontrolpanel', 'Microsoft\.StartExperiencesApp'
+    'Microsoft\.Windows\.CloudExperienceHost', 'Microsoft\.Windows\.ContentDeliveryManager'
+    'Microsoft\.Windows\.PeopleExperienceHost', 'Microsoft\.Windows\.OOBENetwork'
+    'Microsoft\.Windows\.CapturePicker', 'Microsoft\.Windows\.PinningConfirmationDialog'
+    'Microsoft\.Windows\.PrintQueueActionCenter', 'Windows\.PrintDialog'
+    'Microsoft\.Windows\.XGpuEjectDialog', 'Microsoft\.AsyncTextService'
+    'Microsoft\.Ink\.', 'Microsoft\.ApplicationCompatibilityEnhancements'
     'Windows\.CBSPreview'
-    'Microsoft\.WindowsTerminal'
-    'Microsoft\.Winget'
-    'Microsoft\.PowerShell'
+
+    # Accessibility. Never remove without a deliberate decision.
+    'Microsoft\.Windows\.NarratorQuickStart', 'Microsoft\.Windows\.ParentalControls'
+
+    # Codecs. Removing these breaks video and image playback in ways that look like
+    # "the file is corrupt" rather than "a codec is missing".
+    'VideoExtension', 'ImageExtension', 'MediaExtensions', 'WebMediaExtensions'
+
+    # Browser engine
+    'Microsoft\.MicrosoftEdge', 'Microsoft\.Edge', 'MicrosoftEdge'
+
+    # Platform packages Windows ships and services itself
+    'MicrosoftWindows\.Client', 'MicrosoftWindows\.UndockedDevKit'
+    '^MicrosoftWindows\.\d+\.'          # numbered system UI packages
+    '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-'      # GUID-named system packages
+    'MicrosoftWindows\.CrossDevice', 'Microsoft\.OfficePushNotificationUtility'
+    'Microsoft\.Office\.ActionsServer', 'Microsoft\.XboxGameCallableUI'
+    'Microsoft\.GamingServices'           # Game Pass installs break without it
+    '^aimgr$', '^MdOdr'
+
+    # Terminal / shell tooling
+    'Microsoft\.WindowsTerminal', 'Microsoft\.Winget', 'Microsoft\.PowerShell'
+
+    # Hardware vendor control panels: tied to the driver, not optional software
+    '^NVIDIACorp\.', '^AdvancedMicroDevices', '^IntelCorporation'
+    'RealtekSemiconductor'
+
+    # WSL - Docker Desktop depends on it
+    'WindowsSubsystemForLinux', 'WindowsSubsystemForAndroid'
 )
 
 $ProtectedWin32Patterns = @(
@@ -161,6 +238,428 @@ $ReviewOnly = @{
     'Microsoft.Office.OneNote'         = 'OneNote for Windows 10'
 }
 
+# What each third-party app actually is. "Not on any known list - decide for yourself"
+# is a useless thing to tell someone about 70 rows; a one-line description of what the
+# software does is the difference between a reviewable list and an unreviewable one.
+$KnownApps = @{
+    'WisprFlow.WisprFlow'                = 'Wispr Flow - voice dictation'
+    'Claude'                             = 'Claude desktop app'
+    'SpotifyAB.SpotifyMusic'             = 'Spotify'
+    'ZedIndustries.Zed'                  = 'Zed code editor'
+    'AD2F1837.HPPrinterControl'          = 'HP printer control panel - needed for HP printer features'
+    'CreativeTechnologyLtd.SoundBlasterConnect' = 'Sound Blaster control panel - sound card settings'
+    'Microsoft.Windows.Photos'           = 'Photos - the default image viewer; removing changes what opens .jpg'
+    'Microsoft.WindowsCamera'            = 'Camera app'
+    'Microsoft.M365Companions'           = 'Microsoft 365 companion panes for Office'
+    'PythonSoftwareFoundation.PythonManager' = 'Python version manager (Store edition)'
+    'Microsoft.Copilot'                  = 'Windows Copilot'
+    'JAMSoftware.TreeSizeFreeContextMenu'= 'TreeSize right-click menu entry'
+    'AdobeNotificationClient'            = 'Adobe notification tray agent'
+    'Docker Desktop'                     = 'Docker containers - also pulls in WSL'
+    'Ollama'                             = 'Local LLM runtime - models live separately in ~/.ollama'
+    'Adobe Creative Cloud'               = 'Adobe launcher/updater - required by Photoshop and Lightroom'
+    'UXP WebView Support'                = 'Adobe plugin runtime - required by Photoshop'
+    'Epic Online Services'               = 'Epic multiplayer services - some non-Epic games need it'
+    'Epic Games Launcher'                = 'Epic Games store'
+    'CurseForge'                         = 'Minecraft/game mod manager'
+    'Thunderstore Mod Manager'           = 'Game mod manager'
+    'Foundry Virtual Tabletop'           = 'Foundry VTT - tabletop RPG server'
+    'Safe Exam Browser'                  = 'Locked-down exam browser - only needed if you sit proctored exams'
+    'GoTo'                               = 'GoTo meetings/remote access'
+    'GoTo Opener'                        = 'GoTo helper that launches sessions'
+    'Zoom Workplace'                     = 'Zoom'
+    'Mudlet'                             = 'MUD client'
+    'LycheeSlicer'                       = 'Resin 3D printer slicer'
+    'Unity Hub'                          = 'Unity version manager'
+    'Android Studio'                     = 'Android IDE - large, and pulls an SDK alongside it'
+    'IIS 10.0 Express'                   = 'Local IIS web server for development'
+    'Microsoft Web Deploy'               = 'IIS deployment tooling'
+    'MSYS2'                              = 'Unix toolchain for Windows'
+    'NVM for Windows'                    = 'Node version manager'
+    'GitHub CLI'                         = 'gh command line'
+    'GitHub Desktop'                     = 'Git GUI'
+    'CrystalDiskInfo'                    = 'Drive SMART monitor'
+    'TreeSize Free'                      = 'Disk usage explorer'
+    'Logi Download Assistant'            = 'Logitech installer helper - safe to remove, reappears with Logitech software'
+    'Microsoft GameInput'                = 'Controller input runtime some games require'
+}
+
+# =================================================== aggressive policy: what survives it
+
+# Under -Policy Aggressive the default flips: anything without a recent launch is a
+# removal candidate. These four lists are the whole of what stands against that, so each
+# one exists for a stated reason rather than out of caution.
+
+# 1. The software-engineering toolchain. A compiler you touch twice a year is still a
+#    compiler, and re-establishing a dev environment costs hours, not minutes. Matched as
+#    regex against the display name. Deliberately NOT applied to games: 'Rust' and 'Unity'
+#    are both a language and a title, and an unplayed game must not be rescued by them.
+$DevKeepPatterns = @(
+    # editors and IDEs
+    'Visual Studio', 'VS Code', 'JetBrains', 'IntelliJ', 'PyCharm', 'WebStorm', 'Rider'
+    'CLion', 'GoLand', 'DataGrip', 'Android Studio', 'Zed', 'Neovim', 'Notepad\+\+'
+    'Sublime Text', 'Cursor', 'Eclipse', 'NetBeans'
+    # engines and SDK front ends
+    'Unity', 'Unreal Engine', 'Godot', 'Epic Games.*Engine'
+    # source control and diff
+    '\bGit\b', 'GitHub', 'GitKraken', 'Tortoise', 'Sourcetree', 'WinMerge', 'Beyond Compare'
+    # languages, runtimes, SDKs
+    'Python', 'Node\.js', '\bnvm\b', 'NVM for Windows', 'Java', 'JDK', 'JRE', 'OpenJDK'
+    'Temurin', 'Corretto', 'Zulu', 'Rust', '\bGo\b', 'Ruby', 'Perl', 'PHP', 'Erlang'
+    'Elixir', 'Dart', 'Flutter', '\bSDK\b', 'CMake', 'LLVM', 'Clang', 'MinGW', 'MSYS2'
+    'Cygwin', 'Strawberry'
+    # containers, VMs, cloud
+    'Docker', 'Podman', 'Kubernetes', 'kubectl', 'Vagrant', 'VirtualBox', 'VMware'
+    'Terraform', 'Azure', '\bAWS\b', 'Google Cloud'
+    # databases
+    'SQL Server', 'SQL Management', 'SSMS', 'MySQL', 'MariaDB', 'PostgreSQL', 'pgAdmin'
+    'SQLite', 'MongoDB', 'Redis', 'DBeaver'
+    # APIs, networking, web servers, debugging
+    'Postman', 'Insomnia', 'Fiddler', 'Wireshark', 'PuTTY', 'WinSCP', 'FileZilla'
+    'OpenSSH', 'ngrok', '\bIIS\b', 'Web Deploy', 'nginx', 'Apache'
+    # local AI tooling used for work
+    'Ollama', 'Claude', 'LM Studio'
+    # shells. PowerShell 7 installs as a Win32 program called "PowerShell 7.5.3.0-x64",
+    # which matches none of the Appx-shaped protections, and the maintenance scripts
+    # themselves may be running under it.
+    'PowerShell', '^pwsh', 'Windows Terminal'
+    # Visual Studio ships its parts as separate uninstall entries named vs_something.
+    # Removing one is a broken VS, not a smaller one.
+    '^vs_', 'Microsoft Visual Studio'
+)
+
+# 1b. Game launchers and store clients. A launcher is not an app you use, it is the thing
+#     that owns tens or hundreds of gigabytes of installed games and knows how to get them
+#     back. Removing one orphans its whole library. Steam additionally hosts the dedicated
+#     servers on this machine, and is separately protected by the veto at the end.
+$LauncherKeepPatterns = @(
+    '^Steam$', 'Steam Client', 'Epic Games Launcher', 'CurseForge', 'GOG Galaxy'
+    'Battle\.net', 'EA app', '^Origin$', 'Ubisoft Connect', 'Rockstar Games Launcher'
+    'itch', 'Thunderstore', 'Vortex', 'Mod Organizer', 'Prism Launcher', 'MultiMC'
+)
+
+# 1c. The machine's own administration toolkit - including the tools this maintenance
+#     system reports with. Removing CrystalDiskInfo to save 14 MB while relying on it for
+#     SMART data every night is not a trade worth making.
+$AdminToolKeepPatterns = @(
+    'CrystalDiskInfo', 'TreeSize', 'WinDirStat', 'HWiNFO', 'LibreHardwareMonitor'
+    'OpenHardwareMonitor', '7-Zip', 'WinRAR', 'Sysinternals', 'Process Explorer'
+    'Autoruns', 'Notepad\+\+', 'Everything', 'rufus', 'Ventoy'
+)
+
+# 1d. Cloud sync clients, but only when a shell folder actually lives inside one. That is
+#     the difference between "an app I never open" and "the process that owns my Desktop".
+$CloudSyncKeepPatterns = @(
+    'OneDrive', 'Dropbox', 'Google Drive', 'Box Sync', 'iCloud', 'Nextcloud', 'Sync\.com'
+)
+
+function Get-RedirectedCloudRoot {
+    <#
+    .SYNOPSIS
+        Cloud-sync roots that a Windows shell folder is redirected into.
+    .DESCRIPTION
+        Desktop, Documents and Pictures can all be redirected under OneDrive (or another
+        sync client). When they are, uninstalling that client is not a debloat - it is a
+        data event, and the user finds out by looking at an empty Desktop. Read the actual
+        shell folder registry rather than assuming.
+    #>
+    $roots = New-Object System.Collections.Generic.List[string]
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
+    $names = 'Desktop', 'Personal', 'My Pictures', 'My Music', 'My Video', '{374DE290-123F-4565-9164-39C4925E467B}'
+    try {
+        $props = Get-ItemProperty -Path $key -ErrorAction Stop
+        foreach ($n in $names) {
+            $v = $props.$n
+            if (-not $v) { continue }
+            $expanded = [Environment]::ExpandEnvironmentVariables($v)
+            foreach ($p in $CloudSyncKeepPatterns) {
+                if ($expanded -match $p) { $roots.Add($p); break }
+            }
+        }
+    } catch { }
+    if ($env:OneDrive -and (Test-Path -LiteralPath $env:OneDrive)) { $roots.Add('OneDrive') }
+    return ($roots | Sort-Object -Unique)
+}
+
+# 2. Hardware control panels. Same rationale as the NVIDIA and Realtek entries in the
+#    protected list above: this is the software half of a device you own. Removing it does
+#    not free meaningful space, it just costs you the printer's scan features or the sound
+#    card's mixer.
+$HardwareKeepPatterns = @(
+    'HPPrinterControl', 'HP Smart', 'SoundBlaster', 'Sound Blaster'
+    'Logitech G HUB', 'Corsair iCUE', 'SteelSeries', 'Elgato'
+)
+
+# 3. Runtimes that games you are keeping call into. These never appear in a launch record
+#    because a game loads them, you do not.
+$GameRuntimeKeep = @(
+    'Epic Online Services'
+    'Microsoft GameInput'
+    'Steamworks Common Redistributables'
+    'EasyAntiCheat', 'BattlEye'
+)
+
+# 4. Named keeps. Small, useful, asked for by name.
+$AggressiveKeepNames = @(
+    'Microsoft.WindowsCalculator'
+    'Microsoft.WindowsNotepad'
+)
+
+# ================================================= aggressive policy: what it forces out
+
+# Removed regardless of how recently it ran. Everything here is either explicitly unwanted
+# or reinstallable in a couple of minutes from the Store or the vendor.
+$AggressiveRemovePatterns = @(
+    # Adobe, all of it, including the launcher and the plugin runtime that only exist to
+    # serve Photoshop and Lightroom.
+    '^Adobe', 'Adobe ', 'AdobeNotification', 'UXP WebView', 'Creative Cloud'
+
+    # Copilot in every shape it ships as.
+    'Microsoft\.Copilot', 'Copilot', 'Microsoft\.MicrosoftOfficeHub', 'M365Companions'
+    'Microsoft\.BingSearch', 'Microsoft\.Windows\.Ai\.'
+
+    # Store apps that came with the machine rather than being chosen.
+    'Microsoft\.ZuneMusic', 'Microsoft\.ZuneVideo', 'Microsoft\.WindowsCommunicationsApps'
+    'Microsoft\.MicrosoftStickyNotes', 'Microsoft\.WindowsAlarms'
+    'Microsoft\.WindowsSoundRecorder', 'Microsoft\.Paint', 'Microsoft\.Office\.OneNote'
+    'Microsoft\.Windows\.Photos', 'Microsoft\.WindowsCamera', 'Microsoft\.ScreenSketch'
+    'Microsoft\.MicrosoftEdgeDevToolsClient'
+
+    # Xbox social and overlay layer. GamingServices stays - it is in the protected list,
+    # because Game Pass installs break without it.
+    'Microsoft\.XboxGamingOverlay', 'Microsoft\.XboxGameOverlay'
+    'Microsoft\.XboxSpeechToTextOverlay', 'Microsoft\.Xbox\.TCUI', 'Microsoft\.XboxApp'
+    'Microsoft\.GamingApp'
+)
+
+# Some of the above are not slop, they are defaults you will miss the first time you reach
+# for them. Saying so in the CSV is the difference between an informed removal and a
+# surprise. These rows get their own category so they sort to the top of the report.
+$RemovalConsequence = @{
+    'Microsoft.ScreenSketch'              = 'Snipping Tool. Print Screen and Win+Shift+S stop capturing until something else claims them.'
+    'Microsoft.Windows.Photos'            = 'Photos, the default image viewer. Afterwards .jpg and .png have no default app and Windows asks you to pick one.'
+    'Microsoft.Paint'                     = 'Paint. Nothing else on the machine opens .bmp or does a quick crop.'
+    'Microsoft.GamingApp'                 = 'The Xbox app. Any Game Pass title you have installed stops launching.'
+    'Microsoft.XboxGamingOverlay'         = 'Game Bar. Win+G, its FPS counter, and per-title capture stop working.'
+    'Microsoft.ZuneMusic'                 = 'Media Player, the default audio player. Audio files lose their default app.'
+    'Microsoft.ZuneVideo'                 = 'Films and TV, the default video player.'
+    'Microsoft.WindowsCommunicationsApps' = 'Mail and Calendar. Check no account is configured only there before removing.'
+    'Microsoft.MicrosoftStickyNotes'      = 'Sticky Notes. Any notes still in it go with it.'
+    'Microsoft.WindowsCamera'             = 'Camera. Webcam test and capture move to whatever app you install next.'
+    'Microsoft.Office.OneNote'            = 'OneNote for Windows 10. Notebooks are in the cloud, but check for local-only ones.'
+}
+
+function Test-PatternMatch {
+    <# True if $Name matches any regex in $Patterns. #>
+    param([string]$Name, [string[]]$Patterns)
+    if (-not $Name) { return $false }
+    foreach ($p in $Patterns) {
+        if (-not $p) { continue }
+        if ($Name -match $p) { return $true }
+    }
+    return $false
+}
+
+function Get-PatternMatch {
+    <# The first regex in $Patterns that matches, or $null. Used so the CSV can say which
+       rule fired rather than just asserting a verdict. #>
+    param([string]$Name, [string[]]$Patterns)
+    if (-not $Name) { return $null }
+    foreach ($p in $Patterns) {
+        if (-not $p) { continue }
+        if ($Name -match $p) { return $p }
+    }
+    return $null
+}
+
+function Get-SteamLibraryPaths {
+    <#
+        Every steamapps folder Steam knows about, including libraries on other drives.
+        Duplicated rather than shared because this script is meant to be runnable on its
+        own, without the ServerOps modules present.
+    #>
+    $libs = New-Object System.Collections.Generic.List[string]
+    $steamRoot = $null
+    foreach ($key in 'HKCU:\Software\Valve\Steam', 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam', 'HKLM:\SOFTWARE\Valve\Steam') {
+        try {
+            $props = Get-ItemProperty -Path $key -ErrorAction Stop
+            $v = if ($props.SteamPath) { $props.SteamPath } else { $props.InstallPath }
+            if ($v -and (Test-Path -LiteralPath $v)) { $steamRoot = $v; break }
+        } catch { }
+    }
+    if (-not $steamRoot) {
+        foreach ($guess in "${env:ProgramFiles(x86)}\Steam", "$env:ProgramFiles\Steam", 'C:\Steam') {
+            if ($guess -and (Test-Path -LiteralPath $guess)) { $steamRoot = $guess; break }
+        }
+    }
+    if ($steamRoot) {
+        $sa = Join-Path $steamRoot 'steamapps'
+        if (Test-Path -LiteralPath $sa) { $libs.Add($sa) }
+        $vdf = Join-Path $steamRoot 'steamapps\libraryfolders.vdf'
+        if (Test-Path -LiteralPath $vdf) {
+            foreach ($line in (Get-Content -LiteralPath $vdf -ErrorAction SilentlyContinue)) {
+                if ($line -match '"path"\s+"(.+?)"') {
+                    $lp = Join-Path ($Matches[1] -replace '\\\\', '\') 'steamapps'
+                    if (Test-Path -LiteralPath $lp) { $libs.Add($lp) }
+                }
+            }
+        }
+    }
+    return ($libs | Sort-Object -Unique)
+}
+
+function Get-SteamGameIndex {
+    <#
+    .SYNOPSIS
+        appid -> name and real on-disk size, read from Steam's own manifests.
+    .DESCRIPTION
+        Steam writes no EstimatedSize into the uninstall registry, so every installed
+        game shows as 0 MB - which makes the biggest reclaimable items on the machine
+        look like the smallest. The appmanifest files carry SizeOnDisk, so read those.
+    #>
+    $index = @{}
+    foreach ($lib in (Get-SteamLibraryPaths)) {
+        foreach ($mf in (Get-ChildItem -LiteralPath $lib -Filter 'appmanifest_*.acf' -File -ErrorAction SilentlyContinue)) {
+            try {
+                $txt = Get-Content -LiteralPath $mf.FullName -Raw -ErrorAction Stop
+                $id = $null; $nm = $null; $sz = 0
+                if ($txt -match '"appid"\s+"(\d+)"')      { $id = $Matches[1] }
+                if ($txt -match '"name"\s+"([^"]*)"')      { $nm = $Matches[1] }
+                if ($txt -match '"SizeOnDisk"\s+"(\d+)"') { $sz = [double]$Matches[1] }
+                # Steam records LastPlayed itself. That beats guessing from Prefetch,
+                # and it is the only reliable "have I used this" signal for a game.
+                $played = $null
+                if ($txt -match '"LastPlayed"\s+"(\d+)"') {
+                    $epoch = [double]$Matches[1]
+                    if ($epoch -gt 0) { $played = [datetimeoffset]::FromUnixTimeSeconds($epoch).LocalDateTime }
+                }
+                if ($id) {
+                    $index[$id] = @{
+                        name       = $nm
+                        sizeMB     = [math]::Round($sz / 1MB, 1)
+                        drive      = ($lib.Substring(0,2))
+                        lastPlayed = $played
+                    }
+                }
+            } catch { }
+        }
+    }
+    return $index
+}
+
+function Get-UserAssistIndex {
+    <#
+    .SYNOPSIS
+        Last-run times from UserAssist: executable path -> DateTime.
+    .DESCRIPTION
+        Prefetch only covers what it happened to keep, which is why most rows come back
+        with no usage data. UserAssist is what Explorer itself records every time you
+        launch something, so it covers the desktop applications Prefetch misses. The
+        value names are ROT13-encoded paths and the last-run time is a FILETIME at a
+        fixed offset in the binary blob.
+
+        This matters more than it sounds: without it, "remove anything unused" has no
+        idea what is unused, and silence gets mistaken for absence.
+    #>
+    $index = @{}
+    $roots = @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist'
+    )
+    foreach ($root in $roots) {
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        foreach ($guid in (Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+            $count = Join-Path $guid.PSPath 'Count'
+            if (-not (Test-Path -LiteralPath $count)) { continue }
+            try { $key = Get-Item -LiteralPath $count -ErrorAction Stop } catch { continue }
+            foreach ($valueName in $key.GetValueNames()) {
+                try {
+                    # ROT13: Explorer's idea of obfuscation.
+                    $decoded = -join ($valueName.ToCharArray() | ForEach-Object {
+                        $c = $_
+                        if     ($c -cge 'a' -and $c -cle 'z') { [char](((([int]$c - 97) + 13) % 26) + 97) }
+                        elseif ($c -cge 'A' -and $c -cle 'Z') { [char](((([int]$c - 65) + 13) % 26) + 65) }
+                        else { $c }
+                    })
+                    if ($decoded -notmatch '\.exe$') { continue }
+
+                    $data = $key.GetValue($valueName)
+                    if ($null -eq $data -or $data.Length -lt 68) { continue }
+                    $ft = [BitConverter]::ToInt64($data, 60)
+                    if ($ft -le 0) { continue }
+                    $when = [datetime]::FromFileTime($ft)
+                    if ($when.Year -lt 2000 -or $when -gt (Get-Date).AddDays(1)) { continue }
+
+                    $exe = (Split-Path $decoded -Leaf).ToUpperInvariant()
+                    if (-not $index.ContainsKey($exe) -or $index[$exe] -lt $when) {
+                        $index[$exe] = $when
+                    }
+                } catch { }
+            }
+        }
+    }
+    return $index
+}
+
+function Get-ProtectedServerPath {
+    <#
+    .SYNOPSIS
+        Install paths that servers.json depends on.
+    .DESCRIPTION
+        A dedicated server is installed software that is never "played", so every
+        usage heuristic reads it as abandoned. Removing the Palworld dedicated server
+        because nobody launched it from Explorer in 14 days would be the single worst
+        thing this script could do, so the running configuration itself is the veto.
+
+        Scope matters as much as the veto. servers.json ships with disabled example
+        blocks, and a name veto derived from an example protects real software the
+        example has nothing to do with: a disabled "Conan Exiles" block was enough to
+        make an actual, unplayed Conan server look untouchable. So:
+
+          enabled  -> veto by name AND by path
+          disabled -> veto by path, and only where that path exists on disk
+
+        A disabled entry pointing at a real directory is a server you turned off and
+        will turn back on. A disabled entry pointing at nothing is documentation.
+    #>
+    param([string]$ServersConfigPath)
+    $paths = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path -LiteralPath $ServersConfigPath)) { return $paths }
+    try {
+        $cfg = Get-Content -LiteralPath $ServersConfigPath -Raw | ConvertFrom-Json
+        foreach ($srv in @($cfg.servers)) {
+            $isEnabled = [bool]$srv.enabled
+
+            $candidates = New-Object System.Collections.Generic.List[string]
+            foreach ($v in @($srv.start.path, $srv.start.workingDirectory, $srv.stop.path)) {
+                if ($v) { $candidates.Add((Split-Path -Path $v -Parent)) }
+            }
+            foreach ($b in @($srv.backupPaths)) { if ($b) { $candidates.Add($b) } }
+            if ($srv.stop.api.passwordFromFile) {
+                $candidates.Add((Split-Path -Path $srv.stop.api.passwordFromFile -Parent))
+            }
+
+            foreach ($c in $candidates) {
+                if (-not $c) { continue }
+                if ($isEnabled -or (Test-Path -LiteralPath $c)) { $paths.Add($c) }
+            }
+
+            # A name veto is a substring match, which is powerful enough to be wrong.
+            # Only a server configured to actually run earns one.
+            if ($isEnabled -and $srv.name) { $paths.Add("::name::$($srv.name)") }
+        }
+    } catch { }
+    return $paths
+}
+
+function Get-AppDescription {
+    param([string]$Name)
+    if ($KnownApps.ContainsKey($Name)) { return $KnownApps[$Name] }
+    foreach ($k in $KnownApps.Keys) {
+        if ($Name -like "$k*") { return $KnownApps[$k] }
+    }
+    return $null
+}
+
 function Test-Protected {
     param([string]$Name, [string]$Type)
     $patterns = if ($Type -eq 'Appx') { $ProtectedAppxPatterns } else { $ProtectedWin32Patterns }
@@ -184,20 +683,31 @@ try {
     }
     Write-Host "  indexed $($prefetchIndex.Count) executable(s)" -ForegroundColor Green
 } catch {
-    Write-Host '  Prefetch unreadable (needs elevation, or is disabled). LastUsed will be blank.' -ForegroundColor Yellow
+    Write-Host '  Prefetch unreadable (needs elevation, or it is disabled).' -ForegroundColor Yellow
 }
 
+Write-Host 'Reading launch history from UserAssist...' -ForegroundColor Cyan
+$userAssistIndex = @{}
+try {
+    $userAssistIndex = Get-UserAssistIndex
+    Write-Host "  $($userAssistIndex.Count) executable(s) with a recorded launch time" -ForegroundColor Green
+} catch {
+    Write-Host "  UserAssist unreadable: $($_.Exception.Message)" -ForegroundColor Yellow
+}
+
+
 function Get-LastRun {
+    <# Newest evidence from either source wins. #>
     param([string]$InstallLocation, [string]$DisplayName)
     $best = $null
     if ($InstallLocation -and (Test-Path -LiteralPath $InstallLocation)) {
         try {
             $exes = Get-ChildItem -LiteralPath $InstallLocation -Filter '*.exe' -File -Recurse -Depth 2 -ErrorAction SilentlyContinue |
-                    Select-Object -First 40
+                    Select-Object -First 60
             foreach ($e in $exes) {
                 $key = $e.Name.ToUpperInvariant()
-                if ($prefetchIndex.ContainsKey($key)) {
-                    if (-not $best -or $prefetchIndex[$key] -gt $best) { $best = $prefetchIndex[$key] }
+                foreach ($src in @($prefetchIndex, $userAssistIndex)) {
+                    if ($src.ContainsKey($key) -and (-not $best -or $src[$key] -gt $best)) { $best = $src[$key] }
                 }
             }
         } catch { }
@@ -230,7 +740,13 @@ try {
     $packages = @(Get-AppxPackage -ErrorAction SilentlyContinue)
 }
 
+$seenAppx = @{}
 foreach ($p in $packages) {
+    # -AllUsers returns one entry per user profile, so the same package can appear
+    # several times. The list is for deciding, not for auditing installs - one row each.
+    if ($seenAppx.ContainsKey($p.Name)) { continue }
+    $seenAppx[$p.Name] = $true
+
     if ($p.IsFramework -or $p.SignatureKind -eq 'System' -and $p.Name -match 'Microsoft\.Windows\.') {
         # frameworks and core shell packages are never candidates
     }
@@ -254,9 +770,15 @@ foreach ($p in $packages) {
         $decision = 'KEEP'
         $category = 'Review - may be in use'
     } else {
-        $reason = 'Not on any known list - decide for yourself'
+        $desc = Get-AppDescription -Name $p.Name
+        if ($desc) {
+            $reason = $desc
+            $category = 'Known program'
+        } else {
+            $reason = 'Store app, not on any known list. If you do not recognise the publisher, look it up before removing it.'
+            $category = 'Unclassified'
+        }
         $decision = 'KEEP'
-        $category = 'Unclassified'
     }
 
     $sizeMB = Get-DirSizeMB $p.InstallLocation
@@ -271,9 +793,11 @@ foreach ($p in $packages) {
         Publisher       = ($p.Publisher -replace '^CN=([^,]+).*$', '$1')
         Version         = $p.Version
         SizeMB          = $sizeMB
+        Drive           = 'C:'
         InstallDate     = ''
         LastUsed        = ''
         DaysSinceUsed   = ''
+        InstallLocation = $p.InstallLocation
         Id              = $p.PackageFullName
         UninstallMethod = 'Remove-AppxPackage'
         UninstallString = ''
@@ -305,9 +829,11 @@ try {
             Publisher       = ''
             Version         = $pp.Version
             SizeMB          = ''
+            Drive           = 'C:'
             InstallDate     = ''
             LastUsed        = ''
             DaysSinceUsed   = ''
+            InstallLocation = ''
             Id              = $pp.PackageName
             UninstallMethod = 'Remove-AppxProvisionedPackage'
             UninstallString = ''
@@ -321,6 +847,15 @@ try {
 Write-Host "  $provCount provisioned candidate(s)" -ForegroundColor Green
 
 # =========================================================================== 2. Win32
+
+$serverPaths = @(Get-ProtectedServerPath -ServersConfigPath $ServersConfigPath)
+if ($serverPaths.Count -gt 0) {
+    Write-Host "Vetoing anything $ServersConfigPath depends on ($($serverPaths.Count) path(s))" -ForegroundColor Cyan
+}
+
+Write-Host 'Reading Steam manifests for real game sizes...' -ForegroundColor Cyan
+$steamIndex = Get-SteamGameIndex
+Write-Host "  $($steamIndex.Count) installed Steam title(s)" -ForegroundColor Green
 
 Write-Host 'Inventorying desktop programs...' -ForegroundColor Cyan
 $uninstallKeys = @(
@@ -381,14 +916,54 @@ foreach ($keyPattern in $uninstallKeys) {
         $category = 'Installed program'
         $reason   = 'Review - decide for yourself'
         $decision = 'KEEP'
+        $drive    = ''
+        if ($k.InstallLocation -and $k.InstallLocation -match '^([A-Za-z]:)') { $drive = $Matches[1].ToUpper() }
 
-        if ($daysSince -ne '' -and $daysSince -ge $UnusedAfterDays) {
+        $desc = Get-AppDescription -Name $name
+
+        # A Steam title uninstalls through Steam and reports no size in the registry, so
+        # take the real figure from Steam's own manifest. Otherwise the largest things on
+        # the disk appear as the smallest.
+        if ($uninstallString -match 'steam://uninstall/(\d+)') {
+            $appid = $Matches[1]
+            $category = 'Steam game'
+            $reason   = "Steam title (app $appid) - uninstalls through Steam"
+            $silent = 'Yes'
+            $method = 'Steam'
+            if ($steamIndex.ContainsKey($appid)) {
+                $sizeMB = $steamIndex[$appid].sizeMB
+                $drive  = $steamIndex[$appid].drive
+                $gb     = [math]::Round($sizeMB / 1024, 1)
+                # Steam's own LastPlayed beats every other signal for a game.
+                $lp = $steamIndex[$appid].lastPlayed
+                if ($lp) {
+                    $daysSince = [int]((Get-Date) - $lp).TotalDays
+                    $lastUsed  = $lp.ToString('yyyy-MM-dd')
+                    if ($daysSince -ge $UnusedAfterDays) {
+                        $decision = 'REMOVE'
+                        $category = 'Unused game'
+                        $reason   = "$gb GB on $drive, not played in $daysSince days (Steam's own record)"
+                    } else {
+                        $reason = "$gb GB on $drive, played $daysSince day(s) ago"
+                    }
+                } else {
+                    $reason = "$gb GB on $drive, never launched through Steam - could be a server or a tool rather than a game"
+                }
+            }
+        }
+        # "$daysSince" -ne '' rather than $daysSince -ne '': PowerShell coerces the right
+        # operand to the left operand's type, so a bare `0 -ne ''` is $false and a program
+        # launched TODAY reads as having no usage data at all.
+        elseif (("$daysSince" -ne '') -and $daysSince -ge $UnusedAfterDays) {
             $category = 'Unused'
-            $reason   = "Not launched in $daysSince days"
-            $decision = 'KEEP'   # still conservative: you confirm, we do not guess
-        } elseif ($daysSince -eq '') {
+            $decision = 'REMOVE'
+            $reason   = "Not launched in $daysSince days" + $(if ($desc) { " - $desc" } else { '' })
+        } elseif ($desc) {
+            $category = 'Known program'
+            $reason   = $desc + $(if ("$daysSince" -ne '') { " (last run $daysSince d ago)" } else { '' })
+        } elseif ("$daysSince" -eq '') {
             $category = 'No usage data'
-            $reason   = 'Never seen in Prefetch - either unused, or it is a background/service component'
+            $reason   = 'No launch record in Prefetch or UserAssist. That is NOT evidence of disuse - background components and anything started by a service or shortcut chain never appear. Kept for that reason; decide it yourself.'
         } else {
             $reason = "Last launched $daysSince day(s) ago"
         }
@@ -403,9 +978,11 @@ foreach ($keyPattern in $uninstallKeys) {
             Publisher       = $k.Publisher
             Version         = $k.DisplayVersion
             SizeMB          = $sizeMB
+            Drive           = $drive
             InstallDate     = $installDate
             LastUsed        = $lastUsed
             DaysSinceUsed   = $daysSince
+            InstallLocation = $k.InstallLocation
             Id              = $k.PSChildName
             UninstallMethod = $method
             UninstallString = $uninstallString
@@ -418,15 +995,229 @@ Write-Host "  $win32Count desktop program(s)" -ForegroundColor Green
 
 # =========================================================================== 3. output
 
+# ---- flag superseded versions: two of the same thing installed side by side is one of
+# the few genuinely large, genuinely safe wins, and it is invisible in an alphabetical list.
+$byBase = @{}
+foreach ($r in $rows) {
+    if ($r.Type -ne 'Win32' -or $r.Category -eq 'Steam game') { continue }
+    $base = $r.DisplayName
+    $base = $base -replace '\s*\((?:x86|x64|32-bit|64-bit)\)\s*$', ''
+    $base = $base -replace '\s*\b(19|20)\d{2}\b', ''          # year editions
+    $base = $base -replace '\s+v?\d+(\.\d+)*([a-z0-9+._-]*)?\s*$', ''  # trailing version
+    $base = $base.Trim()
+    if (-not $base) { continue }
+    if (-not $byBase.ContainsKey($base)) { $byBase[$base] = @() }
+    $byBase[$base] += $r
+}
+foreach ($base in $byBase.Keys) {
+    $group = @($byBase[$base])
+    if ($group.Count -lt 2) { continue }
+    $ranked = @($group | Sort-Object @{ E = { "$($_.Version)$($_.DisplayName)" } } -Descending)
+    $newest = $ranked[0]
+    foreach ($old in ($ranked | Select-Object -Skip 1)) {
+        $old.Category = 'Superseded version'
+        $old.Reason   = "Older build alongside '$($newest.DisplayName)'. Confirm nothing pins you to this exact version before removing."
+        if (-not $KeepSuperseded) { $old.Decision = 'REMOVE' }
+    }
+}
+
+# ---- aggressive pass: invert the default. Under Balanced, a row with no launch record
+# stays KEEP because absence of evidence is not evidence of disuse. That is the right
+# default for a machine you are still learning. It is the wrong default for one you know,
+# where "I have never heard of this" is itself the finding. Order inside the loop is the
+# policy, so it is written top to bottom in precedence order.
+if ($Policy -eq 'Aggressive') {
+    $flipped = 0
+    $forced  = 0
+
+    $cloudRoots = @(Get-RedirectedCloudRoot)
+    if ($cloudRoots.Count -gt 0) {
+        Write-Host "  shell folders are redirected into: $($cloudRoots -join ', ') - those sync clients are kept" -ForegroundColor Cyan
+    }
+    foreach ($r in $rows) {
+        $n = $r.DisplayName
+
+        # 1. User overrides beat every heuristic in both directions.
+        if ($AlwaysKeep.Count -gt 0 -and (Test-PatternMatch $n $AlwaysKeep)) {
+            $r.Decision = 'KEEP'
+            $r.Category = 'Kept - you said so'
+            $r.Reason   = 'Matched -AlwaysKeep.'
+            continue
+        }
+        if ($AlwaysRemove.Count -gt 0 -and (Test-PatternMatch $n $AlwaysRemove)) {
+            $r.Decision = 'REMOVE'
+            $r.Category = 'Aggressive - you said so'
+            $r.Reason   = 'Matched -AlwaysRemove.'
+            $forced++
+            continue
+        }
+
+        # 2. Things you named as unwanted go, however recently they ran.
+        $slopHit = Get-PatternMatch $n $AggressiveRemovePatterns
+        if ($slopHit) {
+            $r.Decision = 'REMOVE'
+            $forced++
+            if ($RemovalConsequence.ContainsKey($n)) {
+                $r.Category = 'Aggressive - check consequence'
+                $r.Reason   = 'YOU WILL NOTICE THIS ONE: ' + $RemovalConsequence[$n]
+            } else {
+                $r.Category = 'Aggressive - unwanted'
+                $r.Reason   = "On the always-remove list (rule: $slopHit). Reinstallable from the Store or the vendor if you change your mind."
+            }
+            continue
+        }
+
+        # 3. A game already judged unused stays judged unused. Checked before the keep
+        #    lists on purpose: 'Rust', 'Unity' and 'Go' are titles as well as tooling, and
+        #    a dev-tool pattern must never resurrect a game you have not played.
+        if ($r.Category -eq 'Unused game') { continue }
+
+        # 4. Keep lists.
+        $keepWhy = $null
+        if ($AggressiveKeepNames -contains $n) {
+            $keepWhy = 'you asked to keep this one by name'
+        } elseif ($r.Category -eq 'Steam game') {
+            $keepWhy = 'a game inside the play window, or one Steam has no play record for'
+        } elseif (Test-PatternMatch $n $GameRuntimeKeep) {
+            $keepWhy = 'a runtime the games you kept load - it never shows a launch record of its own'
+        } elseif (Test-PatternMatch $n $LauncherKeepPatterns) {
+            $keepWhy = 'a game launcher - it owns an installed library, and removing it orphans every game in it'
+        } elseif (Test-PatternMatch $n $DevKeepPatterns) {
+            $keepWhy = 'part of the software-engineering toolchain - rebuilding a dev environment costs hours'
+        } elseif (Test-PatternMatch $n $AdminToolKeepPatterns) {
+            $keepWhy = 'part of this machine''s administration toolkit - the nightly maintenance reports lean on some of these'
+        } elseif ($cloudRoots.Count -gt 0 -and (Test-PatternMatch $n $cloudRoots)) {
+            $keepWhy = 'the sync client that owns a redirected shell folder - uninstalling it is a data event, not a debloat'
+        } elseif (Test-PatternMatch $n $HardwareKeepPatterns) {
+            $keepWhy = 'the software half of hardware you own - removing it costs device features, not disk space'
+        }
+        if ($keepWhy) {
+            $r.Decision = 'KEEP'
+            $r.Category = 'Kept - allowlisted'
+            $r.Reason   = "Kept because it is $keepWhy."
+            continue
+        }
+
+        # 5. Everything still standing: used recently stays, everything else goes.
+        if ($r.Decision -ne 'KEEP') { continue }
+
+        # DaysSinceUsed is an int when we know, and '' when we do not. Compare it as a
+        # STRING to decide which: PowerShell coerces the right operand to the left
+        # operand's type, so `0 -eq ''` is $true, and a naive emptiness test throws away
+        # every program used today - Steam included.
+        $days    = $r.DaysSinceUsed
+        $hasDays = ($null -ne $days) -and ("$days" -ne '')
+
+        if ($hasDays -and [int]$days -lt $UnusedAfterDays) {
+            $r.Category = 'Kept - in use'
+            $r.Reason   = "Launched $days day(s) ago."
+            continue
+        }
+
+        $r.Decision = 'REMOVE'
+        $flipped++
+        if (-not $hasDays) {
+            $r.Category = 'Aggressive - no evidence of use'
+            $r.Reason   = 'No launch record in Prefetch or UserAssist, and nothing on the keep lists claims it. Under the aggressive policy that is enough to remove it. Store apps never carry a launch record, so they all land here.'
+        } else {
+            $r.Category = 'Aggressive - unused'
+            $r.Reason   = "Not launched in $days days and not on any keep list."
+        }
+    }
+    Write-Host "Aggressive policy: $flipped row(s) flipped to REMOVE, $forced forced by name" -ForegroundColor Yellow
+}
+
+# ---- veto anything the running server configuration depends on. Applied AFTER every
+# other rule, so no heuristic can talk its way past it.
+$vetoNames = @($serverPaths | Where-Object { $_ -like '::name::*' } | ForEach-Object { $_.Substring(8) })
+$vetoDirs  = @($serverPaths | Where-Object { $_ -notlike '::name::*' -and $_ })
+
+function Get-ComparablePath {
+    <# Lower-cased, separator-normalised, no trailing slash, no surrounding quotes. #>
+    param([string]$Path)
+    if (-not $Path) { return '' }
+    return ($Path.Trim().Trim('"').Replace('/', '\').TrimEnd('\')).ToLowerInvariant()
+}
+
+function Test-ContainerPath {
+    <#
+        True for paths too broad to reason about ownership with: a drive root, or one of
+        the shared containers everything installs into. 'C:\Program Files' is an ancestor
+        of nearly everything, so treating an ancestor relationship as ownership there
+        would veto the entire report.
+    #>
+    param([string]$Normalised)
+    if (-not $Normalised) { return $true }
+    if ($Normalised -match '^[a-z]:$') { return $true }
+    $containers = @(
+        'c:\program files', 'c:\program files (x86)', 'c:\programdata', 'c:\windows'
+        'c:\users', "$(Get-ComparablePath $env:LOCALAPPDATA)", "$(Get-ComparablePath $env:APPDATA)"
+    )
+    return ($containers -contains $Normalised)
+}
+
+$vetoDirsNorm = @($vetoDirs | ForEach-Object { Get-ComparablePath $_ } | Where-Object { $_ })
+$vetoed = 0
+foreach ($r in $rows) {
+    $hit = $null
+    foreach ($n in $vetoNames) {
+        if ($n -and ($r.DisplayName -like "*$n*")) { $hit = "matches configured server '$n'"; break }
+    }
+    if (-not $hit) {
+        foreach ($d in $vetoDirs) {
+            if (-not $d) { continue }
+            if (($r.UninstallString -and $r.UninstallString -like "*$d*") -or
+                ($r.Id -and "$($r.Id)" -like "*$d*")) { $hit = "installed under $d, which a configured server uses"; break }
+        }
+    }
+    # Ancestors, not just descendants. Steam lives at D:\Steam and the Palworld dedicated
+    # server lives at D:\Steam\steamapps\common\PalServer, so nothing about Steam's own
+    # registry entry mentions the server - yet uninstalling Steam takes the server with
+    # it. Anything whose install directory CONTAINS a server path owns that server.
+    if (-not $hit -and $r.InstallLocation) {
+        $inst = Get-ComparablePath $r.InstallLocation
+        if ($inst -and -not (Test-ContainerPath $inst)) {
+            foreach ($d in $vetoDirsNorm) {
+                if ($d -eq $inst -or $d.StartsWith($inst + '\')) {
+                    $hit = "installed at $($r.InstallLocation), which contains a configured server's files"
+                    break
+                }
+            }
+        }
+    }
+    if ($hit) {
+        $r.Decision = 'KEEP'
+        $r.Category = 'Server dependency'
+        $r.Reason   = "PROTECTED: $hit. A dedicated server is never 'played', so usage heuristics read it as abandoned - the running config vetoes them."
+        $vetoed++
+    }
+}
+if ($vetoed -gt 0) { Write-Host "  $vetoed row(s) vetoed as server dependencies" -ForegroundColor Green }
+
+# Sort so the rows that need a human decision are at the top and the rows that need none
+# are at the bottom: things whose removal you will feel, then bulk removals, then keeps.
 $sorted = $rows | Sort-Object `
     @{ Expression = { switch ($_.Category) {
-        'Known bloat'               { 0 }
-        'Known bloat (provisioned)' { 1 }
-        'Unused'                    { 2 }
-        'Review - may be in use'    { 3 }
-        'Review - provisioned'      { 4 }
-        'No usage data'             { 5 }
-        default                     { 6 }
+        'Aggressive - check consequence' { 0 }
+        'Aggressive - you said so'       { 1 }
+        'Aggressive - unwanted'          { 1 }
+        'Known bloat'                    { 2 }
+        'Known bloat (provisioned)'      { 3 }
+        'Superseded version'             { 4 }
+        'Unused'                         { 5 }
+        'Unused game'                    { 5 }
+        'Aggressive - unused'            { 6 }
+        'Aggressive - no evidence of use' { 7 }
+        'Kept - you said so'             { 8 }
+        'Kept - allowlisted'             { 8 }
+        'Kept - in use'                  { 8 }
+        'Steam game'                     { 9 }
+        'Server dependency'              { 9 }
+        'Known program'                  { 10 }
+        'Review - may be in use'         { 11 }
+        'Review - provisioned'           { 12 }
+        'No usage data'                  { 13 }
+        default                          { 14 }
     } } },
     @{ Expression = { if ($_.SizeMB -eq '' -or $null -eq $_.SizeMB) { 0 } else { [double]$_.SizeMB } }; Descending = $true }
 
@@ -460,7 +1251,23 @@ $totalMB = ($sorted | Where-Object { $_.SizeMB -ne '' -and $null -ne $_.SizeMB }
 Write-Host ''
 Write-Host "Report : $OutputPath" -ForegroundColor Green
 Write-Host "Withheld as protected: $protPath ($($skippedProtected.Count) items)" -ForegroundColor Gray
-Write-Host ("Rows   : {0} total, {1} pre-marked REMOVE, {2:N0} MB catalogued" -f $sorted.Count, $removeCount, $totalMB) -ForegroundColor Green
+$removeMB = ($sorted | Where-Object { $_.Decision -eq 'REMOVE' -and $_.SizeMB -ne '' -and $null -ne $_.SizeMB } | Measure-Object -Property SizeMB -Sum).Sum
+Write-Host ("Rows   : {0} total, {1} pre-marked REMOVE ({2:N1} GB), {3:N0} MB catalogued" -f $sorted.Count, $removeCount, ($removeMB/1024), $totalMB) -ForegroundColor Green
+if ($Policy -eq 'Aggressive') {
+    Write-Host ("Policy : AGGRESSIVE. Everything is a removal candidate unless it ran inside {0} days," -f $UnusedAfterDays) -ForegroundColor Yellow
+    Write-Host '         is dev tooling, is a game you still play, is a hardware control panel, or was' -ForegroundColor Yellow
+    Write-Host '         named as a keep. Rows with NO usage record are REMOVED, not kept.' -ForegroundColor Yellow
+    $consequence = @($sorted | Where-Object { $_.Category -eq 'Aggressive - check consequence' })
+    if ($consequence.Count -gt 0) {
+        Write-Host ''
+        Write-Host "READ THESE $($consequence.Count) FIRST - removing them changes something you will notice:" -ForegroundColor Red
+        foreach ($c in $consequence) { Write-Host ("  {0,-40} {1}" -f $c.DisplayName, $c.Reason) -ForegroundColor Gray }
+    }
+} else {
+    Write-Host ("Policy : BALANCED. Anything with a recorded last-run older than {0} days is pre-marked REMOVE." -f $UnusedAfterDays) -ForegroundColor Gray
+    Write-Host '         Rows with NO usage record stay KEEP - absence of evidence is not evidence of disuse.' -ForegroundColor Gray
+    Write-Host '         Run with -Policy Aggressive to invert that and treat unknown software as removable.' -ForegroundColor Gray
+}
 Write-Host ''
 Write-Host 'Next: open the CSV, delete the rows you want to keep (or set Decision to KEEP),' -ForegroundColor Cyan
 Write-Host '      then run Invoke-Debloat.ps1 -ReportPath "<this file>" -WhatIf' -ForegroundColor Cyan

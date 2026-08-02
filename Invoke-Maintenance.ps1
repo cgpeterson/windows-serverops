@@ -54,8 +54,8 @@
 
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [string]$ConfigPath = (Join-Path $PSScriptRoot 'config\maintenance.json'),
-    [string]$ServersConfigPath = (Join-Path $PSScriptRoot 'config\servers.json'),
+    [string]$ConfigPath,
+    [string]$ServersConfigPath,
     [ValidateSet('Auto', 'Daily', 'Deep')][string]$Mode = 'Auto',
     [switch]$NoReboot,
     [switch]$SkipServers,
@@ -68,12 +68,35 @@ param(
     # Run everything except these.
     [string[]]$Skip
 )
+# --- $PSScriptRoot-based defaults ------------------------------------------------
+# Resolved here rather than in param(): Windows PowerShell 5.1 binds parameter
+# defaults before $PSScriptRoot exists when this script is launched via
+# `powershell.exe -File`, which made these blow up at binding time (and silently
+# killed the scheduled tasks). Doing it in the body behaves the same under -File,
+# -Command and dot-sourcing.
+if ([string]::IsNullOrEmpty($ConfigPath)) { $ConfigPath = (Join-Path $PSScriptRoot 'config\maintenance.json') }
+if ([string]::IsNullOrEmpty($ServersConfigPath)) { $ServersConfigPath = (Join-Path $PSScriptRoot 'config\servers.json') }
+
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference    = 'SilentlyContinue'
 
+# Launch beacon: the very first thing that happens, before any module import or config
+# read can fail. When a night goes silent, this file is what tells "the task never
+# fired" apart from "the task fired and the script died before it could log" - two
+# problems with completely different fixes.
+try {
+    $beaconDir = Join-Path $PSScriptRoot 'logs'
+    if (-not (Test-Path -LiteralPath $beaconDir)) { New-Item -ItemType Directory -Path $beaconDir -Force | Out-Null }
+    Add-Content -LiteralPath (Join-Path $beaconDir 'task-launches.log') -Value (
+        '{0} launched as {1}\{2}, PID {3}, PowerShell {4}, mode {5}' -f `
+        (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $env:USERDOMAIN, $env:USERNAME, $PID,
+        $PSVersionTable.PSVersion, $Mode) -ErrorAction Stop
+} catch { }
+
 Import-Module (Join-Path $PSScriptRoot 'Modules\MaintenanceCore.psm1') -Force -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'Modules\ServerControl.psm1')   -Force -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot 'Modules\HardwareTelemetry.psm1') -Force -ErrorAction Stop
 
 # =============================================================================== setup
 
@@ -166,6 +189,7 @@ $logPath = Join-Path $logDir ("maintenance_{0}_{1}.log" -f $runMode.ToLower(), $
 $liveLogName = Get-ConfigValue $cfg.logging 'liveLogName' 'current.log'
 $liveLogPath = if ($liveLogName) { Join-Path $logDir $liveLogName } else { $null }
 $traceOn     = (Get-ConfigValue $cfg.logging 'trace' $false) -eq $true
+$hb          = [int](Get-ConfigValue $cfg.logging 'heartbeatSeconds' 60)
 
 Initialize-MaintLog -Path $logPath -Mode $runMode -LivePath $liveLogPath -Trace:$traceOn
 $script:MaintStart = Get-Date
@@ -192,11 +216,14 @@ if ($Skip)  { Write-MaintLog ("Step filter: skipping {0}" -f ($Skip -join ', '))
 # boundary correctly.
 $script:DriveHealth      = New-Object System.Collections.Generic.List[object]
 $script:UpdatesInstalled = 0
+$script:Temperatures     = New-Object System.Collections.Generic.List[object]
+$script:WheaCorrected    = 0
+$script:WheaFatal        = 0
 
 # =========================================================== 1. pre-flight health
 
 $diskRows = New-Object System.Collections.Generic.List[object]
-Invoke-MaintStep 'Disk space and health' -Key 'disk' {
+$null = Invoke-MaintStep 'Disk space and health' -Key 'disk' {
     $warnPct = [double](Get-ConfigValue $cfg.health 'lowDiskWarnPercent' 15)
     $critPct = [double](Get-ConfigValue $cfg.health 'lowDiskCriticalPercent' 8)
     $prevFree = Get-ConfigValue $state 'diskFree' @{}
@@ -236,7 +263,7 @@ Invoke-MaintStep 'Disk space and health' -Key 'disk' {
     Add-MaintSection -Title 'Disk space' -Body $diskRows
 }
 
-Invoke-MaintStep 'Physical drive health (SMART)' -Key 'smart' {
+$null = Invoke-MaintStep 'Physical drive health (SMART)' -Key 'smart' {
     $rows = @()
     try {
         foreach ($pd in (Get-PhysicalDisk -ErrorAction Stop)) {
@@ -281,6 +308,115 @@ Invoke-MaintStep 'Physical drive health (SMART)' -Key 'smart' {
 
 $pendingReboot = Get-MaintPendingReboot
 if ($pendingReboot) { Write-MaintLog 'Windows reports a reboot is already pending.' 'WARN' }
+
+$null = Invoke-MaintStep 'Temperatures' -Key 'temps' {
+    if ((Get-ConfigValue $cfg.temperature 'enabled' $true) -ne $true) { return }
+
+    $readings = @(Get-HardwareTemperature)
+    if ($readings.Count -eq 0) {
+        Write-MaintLog '  no temperature sources responded' 'WARN'
+        Add-MaintSection -Title 'Temperatures' -Body 'No temperature source available on this machine.' `
+            -Note 'Windows exposes no universal temperature API. Installing LibreHardwareMonitor and leaving it running with WMI enabled gives per-core CPU and GPU readings; without it, only drive temperatures and (with NVIDIA drivers) the GPU are visible.'
+        Add-MaintFinding -Title 'No temperature readings available' -Detail 'Install LibreHardwareMonitor and enable its WMI provider to trend CPU temperature. Drive and GPU readings need no extra software.' -Severity 'Info'
+        return
+    }
+
+    # Historic series per sensor, so creep is measured against this machine's own past
+    # rather than against a generic number.
+    $hist = @(Get-MaintHistory -Path (Join-Path $reportDir 'history.jsonl') | Where-Object { $_.kind -ne 'monthly' })
+    $rows = @()
+
+    foreach ($r in $readings) {
+        $sev = Get-TemperatureSeverity -Reading $r -Thresholds (Get-ConfigValue $cfg.temperature 'thresholds')
+
+        $series = @()
+        foreach ($h in $hist) {
+            $match = $null
+            if ($h.temperatures) { $match = @($h.temperatures | Where-Object { $_.name -eq $r.name }) | Select-Object -First 1 }
+            $series += $(if ($match) { [double]$match.celsius } else { $null })
+        }
+        $series += [double]$r.celsius
+
+        $creep = Get-TemperatureCreep -Series $series `
+            -RecentRuns   ([int](Get-ConfigValue $cfg.temperature 'creepRecentRuns' 7)) `
+            -BaselineRuns ([int](Get-ConfigValue $cfg.temperature 'creepBaselineRuns' 21)) `
+            -MinimumRuns  ([int](Get-ConfigValue $cfg.temperature 'creepMinimumRuns' 14))
+
+        $creepText = 'gathering baseline'
+        if ($creep.enoughData) {
+            $d = [double]$creep.deltaC
+            $creepText = if ([math]::Abs($d) -lt 0.5) { 'steady' }
+                         elseif ($d -gt 0) { '+{0} C vs baseline' -f $d }
+                         else { '{0} C vs baseline' -f $d }
+
+            $warnC = [double](Get-ConfigValue $cfg.temperature 'creepWarnC' 5)
+            $critC = [double](Get-ConfigValue $cfg.temperature 'creepCriticalC' 8)
+            if ($d -ge $critC) {
+                Add-MaintFinding -Title "$($r.name) is running $d C hotter than it was" -Detail ("Recent average {0} C against a baseline of {1} C over {2} runs. At the same workload that means restricted airflow, a failing fan, or thermal compound past its life." -f $creep.recentMean, $creep.baselineMean, $creep.runs) -Severity 'Critical'
+            } elseif ($d -ge $warnC) {
+                Add-MaintFinding -Title "$($r.name) is trending warmer" -Detail ("Up {0} C on its own baseline ({1} C to {2} C). Worth watching; if it keeps climbing, look at dust and fans." -f $d, $creep.baselineMean, $creep.recentMean) -Severity 'Warning'
+            }
+        }
+
+        if ($sev.severity -eq 'Critical') {
+            Add-MaintFinding -Title "$($r.name) is too hot: $($r.celsius) C" -Detail ("Above the critical threshold of {0} C for a {1} component." -f $sev.crit, $r.kind) -Severity 'Critical'
+        } elseif ($sev.severity -eq 'Warning') {
+            Add-MaintFinding -Title "$($r.name) is warm: $($r.celsius) C" -Detail ("Above the warning threshold of {0} C for a {1} component." -f $sev.warn, $r.kind) -Severity 'Warning'
+        }
+
+        $rows += [pscustomobject]@{
+            Component = $r.name
+            Kind      = $r.kind
+            'Temp C'  = $r.celsius
+            Status    = $sev.severity
+            Trend     = $creepText
+            Source    = $r.source
+        }
+
+        $script:Temperatures.Add([pscustomobject]@{
+            name = $r.name; kind = "$($r.kind)"; celsius = [double]$r.celsius; source = "$($r.source)"
+        })
+        Write-MaintLog ("  {0,-32} {1,5} C  {2}  [{3}]" -f $r.name, $r.celsius, $creepText, $r.source)
+    }
+
+    Add-MaintSection -Title 'Temperatures' -Body $rows -Note 'Trend compares the last few runs against this machine''s own earlier baseline. A single reading is weather; a component several degrees warmer than it was a month ago at the same workload is a fan, dust, or thermal compound.'
+}
+
+$null = Invoke-MaintStep 'Hardware error events (WHEA)' -Key 'whea' {
+    $hours = [int](Get-ConfigValue $cfg.health 'eventLogLookbackHours' 26)
+    $whea = Get-WheaEvent -LookbackHours $hours
+
+    if (-not $whea.available) {
+        Write-MaintLog '  WHEA log unreadable (needs elevation)' 'WARN'
+        return
+    }
+
+    $script:WheaCorrected = [int]$whea.corrected
+    $script:WheaFatal     = [int]$whea.fatal
+    Write-MaintLog ("  {0} corrected, {1} fatal in the last {2}h" -f $whea.corrected, $whea.fatal, $hours)
+
+    if ($whea.fatal -gt 0) {
+        Add-MaintFinding -Title "$($whea.fatal) FATAL hardware error(s) logged" -Detail 'WHEA recorded an uncorrectable hardware error. This is CPU, memory, or PCIe level and is not a Windows problem. Check the WHEA section, and treat memory and power delivery as prime suspects.' -Severity 'Critical'
+    } elseif ($whea.corrected -gt 0) {
+        Add-MaintFinding -Title "$($whea.corrected) corrected hardware error(s) logged" -Detail 'The machine recovered, so nothing looked wrong. Corrected errors are the earliest software-visible sign of failing hardware, and a count that climbs run over run often precedes real failure by weeks. One-off entries are common and not alarming.' -Severity 'Warning'
+    }
+
+    Add-MaintSection -Title 'Hardware errors (WHEA)' `
+        -Body $(if ($whea.events.Count -gt 0) { $whea.events } else { "No WHEA events in the last $hours hours." }) `
+        -Note 'Windows Hardware Error Architecture. Corrected entries mean the hardware recovered; the number mattering more than any single event.'
+
+    $mem = Get-MemoryDiagnosticResult -LookbackDays 45
+    if ($mem) {
+        $when = $mem.when.ToString('yyyy-MM-dd HH:mm')
+        if ($mem.passed) {
+            Add-MaintSection -Title 'Memory diagnostic' -Body "Last run $when - no errors detected."
+            Write-MaintLog "  memory diagnostic $when : passed" 'OK'
+        } else {
+            Add-MaintFinding -Title 'Memory diagnostic found errors' -Detail "Run at $when. Failing RAM corrupts data silently long before it crashes anything. Test sticks individually to find the bad one." -Severity 'Critical'
+            Add-MaintSection -Title 'Memory diagnostic' -Body "Last run $when - ERRORS DETECTED."
+        }
+    }
+}
 
 # =========================================================== 2. capture player state
 
@@ -335,9 +471,17 @@ if ($willReboot) {
 # A List, not an array: this is populated inside a step scriptblock and consumed
 # outside it. With `$stopped += $s` the child scope would shadow the variable and the
 # restart loop below would silently find nothing to restart.
+# Taken before any server is stopped and held until they are back up - across the
+# reboot, released by Start-Servers. Any external watchdog checks this before deciding
+# a missing server process means a crash.
+$lockPath = Join-Path $logDir 'maintenance.lock'
+if (-not $SkipServers -and $servers.Count -gt 0) {
+    Set-MaintenanceLock -Path $lockPath -Reason "$runMode maintenance" -WhatIf:$WhatIfPreference
+}
+
 $stopped = New-Object System.Collections.Generic.List[object]
 if (-not $SkipServers -and $servers.Count -gt 0) {
-    Invoke-MaintStep 'Stop game servers' -Key 'servers' {
+    $null = Invoke-MaintStep 'Stop game servers' -Key 'servers' {
         foreach ($s in $servers) {
             if (-not (Test-ServerRunning -Definition $s)) { continue }
             if (Stop-GameServer -Definition $s -WhatIf:$WhatIfPreference) {
@@ -351,7 +495,7 @@ if (-not $SkipServers -and $servers.Count -gt 0) {
 
 # =========================================================== 5. backups
 
-Invoke-MaintStep 'Back up server save data' -Key 'backup' {
+$null = Invoke-MaintStep 'Back up server save data' -Key 'backup' {
     $rows = @()
     foreach ($s in $servers) {
         foreach ($src in @(Get-ConfigValue $s 'backupPaths' @())) {
@@ -415,7 +559,7 @@ Invoke-MaintStep 'Back up server save data' -Key 'backup' {
 
 # =========================================================== 6. security
 
-Invoke-MaintStep 'Antivirus status and scan' -Key 'antivirus' {
+$null = Invoke-MaintStep 'Antivirus status and scan' -Key 'antivirus' {
     $rows = @()
     try {
         $mp = Get-MpComputerStatus -ErrorAction Stop
@@ -441,17 +585,29 @@ Invoke-MaintStep 'Antivirus status and scan' -Key 'antivirus' {
         $doQuick = (Get-ConfigValue $cfg.security 'runQuickScanDaily' $true) -eq $true
         $doFull  = $isDeep -and ((Get-ConfigValue $cfg.security 'runFullScanOnDeep' $true) -eq $true)
 
+        $probe = {
+            try {
+                $st = Get-MpComputerStatus -ErrorAction Stop
+                if ($st.ScanInProgress) { "Defender reports a scan in progress" } else { "Defender no longer reports a scan running" }
+            } catch { $null }
+        }
+
         if ($doFull) {
             if ($PSCmdlet.ShouldProcess('Defender', 'full scan')) {
-                Write-MaintLog '  starting FULL scan, this takes a while'
-                Start-MpScan -ScanType FullScan -ErrorAction Stop
-                Write-MaintLog '  full scan complete' 'OK'
+                $limit = [int](Get-ConfigValue $cfg.security 'fullScanTimeoutMinutes' 240)
+                Write-MaintLog "  full scan - this is the long one. Limit $limit min."
+                Invoke-MaintLongOperation -Label 'Full antivirus scan' -TimeoutMinutes $limit `
+                    -HeartbeatSeconds $hb -StatusProbe $probe -Action {
+                        Start-MpScan -ScanType FullScan -ErrorAction Stop
+                    } | Out-Null
             }
         } elseif ($doQuick) {
             if ($PSCmdlet.ShouldProcess('Defender', 'quick scan')) {
-                Write-MaintLog '  starting quick scan'
-                Start-MpScan -ScanType QuickScan -ErrorAction Stop
-                Write-MaintLog '  quick scan complete' 'OK'
+                Write-MaintLog '  quick scan'
+                Invoke-MaintLongOperation -Label 'Quick antivirus scan' -TimeoutMinutes 60 `
+                    -HeartbeatSeconds $hb -StatusProbe $probe -Action {
+                        Start-MpScan -ScanType QuickScan -ErrorAction Stop
+                    } | Out-Null
             }
         }
     } catch {
@@ -460,7 +616,7 @@ Invoke-MaintStep 'Antivirus status and scan' -Key 'antivirus' {
     Add-MaintSection -Title 'Antivirus' -Body $rows
 }
 
-Invoke-MaintStep 'Threat history' -Key 'threats' {
+$null = Invoke-MaintStep 'Threat history' -Key 'threats' {
     $rows = @()
     try {
         $threats = @(Get-MpThreatDetection -ErrorAction Stop |
@@ -488,7 +644,7 @@ Invoke-MaintStep 'Threat history' -Key 'threats' {
     Add-MaintSection -Title 'Threat history' -Body $rows
 }
 
-Invoke-MaintStep 'Firewall and encryption' -Key 'firewall' {
+$null = Invoke-MaintStep 'Firewall and encryption' -Key 'firewall' {
     $rows = @()
     try {
         foreach ($p in (Get-NetFirewallProfile -ErrorAction Stop)) {
@@ -506,7 +662,7 @@ Invoke-MaintStep 'Firewall and encryption' -Key 'firewall' {
     Add-MaintSection -Title 'Firewall and encryption' -Body $rows
 }
 
-Invoke-MaintStep 'Failed logon analysis' -Key 'logons' {
+$null = Invoke-MaintStep 'Failed logon analysis' -Key 'logons' {
     if ((Get-ConfigValue $cfg.security 'checkFailedLogons' $true) -ne $true) { return }
     $hours = [int](Get-ConfigValue $cfg.health 'eventLogLookbackHours' 26)
     $threshold = [int](Get-ConfigValue $cfg.security 'failedLogonAlertThreshold' 25)
@@ -539,7 +695,7 @@ Invoke-MaintStep 'Failed logon analysis' -Key 'logons' {
     Add-MaintSection -Title 'Failed logons' -Body $rows
 }
 
-Invoke-MaintStep 'Configuration drift (admins, startup, exclusions, ports)' -Key 'drift' {
+$null = Invoke-MaintStep 'Configuration drift (admins, startup, exclusions, ports)' -Key 'drift' {
     $baseline = Get-ConfigValue $state 'baseline'
     $current = [ordered]@{}
 
@@ -611,7 +767,7 @@ Invoke-MaintStep 'Configuration drift (admins, startup, exclusions, ports)' -Key
 # installed. That ordering is the whole point: the checkpoint captures a known-good
 # machine, and everything that could break it happens downstream of here.
 $script:RestorePointTaken = $false
-Invoke-MaintStep 'System restore point' -Key 'restorepoint' {
+$null = Invoke-MaintStep 'System restore point' -Key 'restorepoint' {
     if ((Get-ConfigValue $cfg.restorePoint 'enabled' $true) -ne $true) {
         Write-MaintLog '  disabled in config'
         return
@@ -620,12 +776,13 @@ Invoke-MaintStep 'System restore point' -Key 'restorepoint' {
         -Description ("ServerOps {0} maintenance" -f $runMode) `
         -SkipRateLimit:((Get-ConfigValue $cfg.restorePoint 'skipRateLimit' $true) -eq $true) `
         -MinFreeSpaceGB ([double](Get-ConfigValue $cfg.restorePoint 'minFreeSpaceGB' 10)) `
+        -MaxShadowStorageGB ([double](Get-ConfigValue $cfg.restorePoint 'maxShadowStorageGB' 10)) `
         -WhatIf:$WhatIfPreference
 }
 
 # =========================================================== 6b. drivers and firmware
 
-Invoke-MaintStep 'Driver inventory and updates' -Key 'drivers' {
+$null = Invoke-MaintStep 'Driver inventory and updates' -Key 'drivers' {
     $dcfg     = Get-ConfigValue $cfg 'drivers'
     $staleDays= [int](Get-ConfigValue $dcfg 'staleAfterDays' 1095)
     $doInstall= (Get-ConfigValue $dcfg 'installFromWindowsUpdate' $false) -eq $true
@@ -741,7 +898,7 @@ Invoke-MaintStep 'Driver inventory and updates' -Key 'drivers' {
 
 # =========================================================== 7. cleanup
 
-Invoke-MaintStep 'Clean temporary files' -Key 'cleanup' {
+$null = Invoke-MaintStep 'Clean temporary files' -Key 'cleanup' {
     $c = $cfg.cleanup
     $targets = @(
         @{ Path = $env:TEMP;                                                    Days = [int](Get-ConfigValue $c 'userTempOlderThanDays' 3);            Label = 'User temp' },
@@ -777,7 +934,7 @@ Invoke-MaintStep 'Clean temporary files' -Key 'cleanup' {
 }
 
 if ($isDeep) {
-    Invoke-MaintStep 'Deep clean: caches' -Key 'deepcache' {
+    $null = Invoke-MaintStep 'Deep clean: caches' -Key 'deepcache' {
         $c = $cfg.cleanup
 
         if ((Get-ConfigValue $c 'deepCleanBrowserCaches' $true) -eq $true) {
@@ -798,7 +955,7 @@ if ($isDeep) {
         }
 
         if ((Get-ConfigValue $c 'deepCleanSteamCaches' $true) -eq $true) {
-            foreach ($root in @("${env:ProgramFiles(x86)}\Steam", 'C:\SteamLibrary', 'C:\Steam')) {
+            foreach ($root in @("${env:ProgramFiles(x86)}\Steam", 'D:\Steam', 'C:\Steam')) {
                 foreach ($sub in 'steamapps\downloading', 'steamapps\temp', 'steamapps\shadercache', 'appcache\httpcache') {
                     $p = Join-Path $root $sub
                     if (Test-Path -LiteralPath $p) {
@@ -819,7 +976,7 @@ if ($isDeep) {
 
 # =========================================================== 8. windows update
 
-Invoke-MaintStep 'Windows Update' -Key 'updates' {
+$null = Invoke-MaintStep 'Windows Update' -Key 'updates' {
     $mode = Get-ConfigValue $cfg.windowsUpdate 'mode' 'install'
     $excludeDrivers = (Get-ConfigValue $cfg.windowsUpdate 'excludeDriverUpdates' $true) -eq $true
     $rows = @()
@@ -890,11 +1047,14 @@ Invoke-MaintStep 'Windows Update' -Key 'updates' {
 
 if ($isDeep) {
 
-    Invoke-MaintStep 'System file integrity (DISM + SFC)' -Key 'integrity' {
+    $null = Invoke-MaintStep 'System file integrity (DISM + SFC)' -Key 'integrity' {
         if (-not $PSCmdlet.ShouldProcess('Windows component store', 'DISM RestoreHealth and SFC scan')) { return }
 
-        Write-MaintLog '  DISM /RestoreHealth (several minutes)'
-        $dism = & dism.exe /Online /Cleanup-Image /RestoreHealth 2>&1 | Out-String
+        Write-MaintLog '  DISM /RestoreHealth'
+        $dism = Invoke-MaintLongOperation -Label 'DISM RestoreHealth' -TimeoutMinutes 90 -HeartbeatSeconds $hb -Action {
+            & dism.exe /Online /Cleanup-Image /RestoreHealth 2>&1 | Out-String
+        }
+        $dism = "$dism"
         if ($dism -match 'The restore operation completed successfully|The operation completed successfully') {
             Write-MaintLog '  DISM reports the component store is healthy' 'OK'
         } else {
@@ -902,8 +1062,11 @@ if ($isDeep) {
             Add-MaintFinding -Title 'DISM RestoreHealth did not report success' -Detail 'Check the deep maintenance log and C:\Windows\Logs\DISM\dism.log.' -Severity 'Warning'
         }
 
-        Write-MaintLog '  SFC /scannow (several minutes)'
-        $sfc = & sfc.exe /scannow 2>&1 | Out-String
+        Write-MaintLog '  SFC /scannow'
+        $sfc = Invoke-MaintLongOperation -Label 'SFC scannow' -TimeoutMinutes 90 -HeartbeatSeconds $hb -Action {
+            & sfc.exe /scannow 2>&1 | Out-String
+        }
+        $sfc = "$sfc"
         if ($sfc -match 'did not find any integrity violations') {
             Write-MaintLog '  SFC found no integrity violations' 'OK'
         } elseif ($sfc -match 'successfully repaired') {
@@ -913,52 +1076,95 @@ if ($isDeep) {
         }
     }
 
-    Invoke-MaintStep 'Component store cleanup' -Key 'componentstore' {
+    $null = Invoke-MaintStep 'Component store cleanup' -Key 'componentstore' {
         if ((Get-ConfigValue $cfg.cleanup 'deepRunComponentCleanup' $true) -ne $true) { return }
         if (-not $PSCmdlet.ShouldProcess('WinSxS component store', 'StartComponentCleanup')) { return }
-        Write-MaintLog '  DISM /StartComponentCleanup'
-        & dism.exe /Online /Cleanup-Image /StartComponentCleanup 2>&1 | Out-Null
-        Write-MaintLog '  done' 'OK'
+        Invoke-MaintLongOperation -Label 'DISM component cleanup' -TimeoutMinutes 90 -HeartbeatSeconds $hb -Action {
+            & dism.exe /Online /Cleanup-Image /StartComponentCleanup 2>&1 | Out-Null
+        } | Out-Null
     }
 
-    Invoke-MaintStep 'Optimize volumes (TRIM on SSD, defrag on HDD)' -Key 'optimize' {
+    $null = Invoke-MaintStep 'Optimize volumes (TRIM on SSD, defrag on HDD)' -Key 'optimize' {
         $rows = @()
+        $guard   = (Get-ConfigValue $cfg.health 'skipOptimizeOnUnhealthyDrives' $true) -eq $true
+        $timeout = [int](Get-ConfigValue $cfg.health 'optimizeTimeoutMinutes' 60)
+
         try {
             foreach ($vol in (Get-Volume -ErrorAction Stop | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' })) {
-                $media = 'Unspecified'
-                try {
-                    $pd = Get-Partition -DriveLetter $vol.DriveLetter -ErrorAction Stop | Get-Disk -ErrorAction Stop |
-                          Get-PhysicalDisk -ErrorAction Stop
-                    if ($pd) { $media = $pd.MediaType }
-                } catch { }
+                $letter = $vol.DriveLetter
 
-                $action = 'skipped'
-                if ($PSCmdlet.ShouldProcess("$($vol.DriveLetter):", "optimize ($media)")) {
+                # Resolving a volume to its physical disks fails on spanned and dynamic
+                # volumes - the partition-to-disk chain simply does not apply. So this
+                # tries the direct route, then falls back to matching by disk number,
+                # and reports honestly when neither works.
+                $disks = @()
+                try {
+                    $disks = @(Get-Partition -DriveLetter $letter -ErrorAction Stop |
+                               Get-Disk -ErrorAction Stop | Get-PhysicalDisk -ErrorAction Stop)
+                } catch { }
+                if ($disks.Count -eq 0) {
                     try {
-                        if ($media -eq 'SSD') {
-                            Optimize-Volume -DriveLetter $vol.DriveLetter -ReTrim -ErrorAction Stop
-                            $action = 'TRIM'
-                        } elseif ($media -eq 'HDD') {
-                            Optimize-Volume -DriveLetter $vol.DriveLetter -Defrag -ErrorAction Stop
-                            $action = 'defrag'
-                        } else {
-                            Optimize-Volume -DriveLetter $vol.DriveLetter -Analyze -ErrorAction Stop
-                            $action = 'analyze only (media type unknown)'
+                        $nums = @(Get-Partition -ErrorAction Stop |
+                                  Where-Object { $_.DriveLetter -eq $letter } |
+                                  Select-Object -ExpandProperty DiskNumber -Unique)
+                        foreach ($n in $nums) {
+                            $disks += @(Get-PhysicalDisk -ErrorAction SilentlyContinue |
+                                        Where-Object { $_.DeviceId -eq "$n" })
                         }
-                    } catch {
-                        $action = "failed: $($_.Exception.Message)"
-                    }
+                    } catch { }
                 }
-                $rows += [pscustomobject]@{ Volume = "$($vol.DriveLetter):"; Media = $media; Action = $action }
-                Write-MaintLog "  $($vol.DriveLetter): $media -> $action"
+
+                $mediaSet = @($disks | ForEach-Object { "$($_.MediaType)" } | Where-Object { $_ -and $_ -ne 'Unspecified' } | Sort-Object -Unique)
+                $media    = if ($mediaSet.Count -eq 1) { $mediaSet[0] } elseif ($mediaSet.Count -gt 1) { 'Mixed' } else { 'Unknown' }
+                $unhealthy = @($disks | Where-Object { $_.HealthStatus -ne 'Healthy' }).Count -gt 0
+                $health    = if ($disks.Count -eq 0) { 'Unknown' } elseif ($unhealthy) { 'Unhealthy' } else { 'Healthy' }
+
+                # Decide first, act second. Anything not positively identified is skipped
+                # rather than "analyzed": a defrag analysis pass on a multi-terabyte
+                # spinning volume costs just as much I/O as the thing it is analysing and
+                # tells you nothing you will act on.
+                $op = $null; $why = $null
+                if ($media -eq 'SSD') {
+                    $op = 'ReTrim'          # cheap and safe even on a tired SSD
+                } elseif ($media -eq 'HDD' -and $health -eq 'Healthy') {
+                    $op = 'Defrag'
+                } elseif ($media -eq 'HDD' -and $guard) {
+                    $why = 'the underlying disk is not reporting Healthy'
+                } elseif ($media -eq 'HDD') {
+                    $op = 'Defrag'
+                } else {
+                    $why = "media type could not be determined (spanned or dynamic volume across $($disks.Count) disk(s))"
+                }
+
+                if (-not $op) {
+                    $rows += [pscustomobject]@{ Volume = "${letter}:"; Media = $media; Health = $health; Action = "SKIPPED - $why" }
+                    Write-MaintLog "  ${letter}: skipped - $why" 'WARN'
+                    if ($media -eq 'HDD') {
+                        Add-MaintFinding -Title "Defrag skipped on ${letter}: - drive not healthy" -Detail 'Defragmenting is the heaviest sustained load a mechanical disk can be given, and this one already reports problems. Copy what matters off it instead. Override with health.skipOptimizeOnUnhealthyDrives.' -Severity 'Warning'
+                    }
+                    continue
+                }
+
+                if (-not $PSCmdlet.ShouldProcess("${letter}:", "optimize ($media, $op)")) {
+                    $rows += [pscustomobject]@{ Volume = "${letter}:"; Media = $media; Health = $health; Action = 'dry run' }
+                    continue
+                }
+
+                Write-MaintLog "  ${letter}: $media, $health -> $op"
+                $res = Invoke-MaintLongOperation -Label "$op on ${letter}:" -TimeoutMinutes $timeout -HeartbeatSeconds $hb -Action ([scriptblock]::Create(@"
+                    try { Optimize-Volume -DriveLetter '$letter' -$op -ErrorAction Stop; 'ok' }
+                    catch { "failed: `$(`$_.Exception.Message)" }
+"@))
+                $action = if ($null -eq $res) { "$op timed out after $timeout min" } elseif ("$res" -eq 'ok') { $op } else { "$res" }
+                $rows += [pscustomobject]@{ Volume = "${letter}:"; Media = $media; Health = $health; Action = $action }
             }
         } catch {
             Write-MaintLog "  volume optimization unavailable: $($_.Exception.Message)" 'WARN'
         }
-        Add-MaintSection -Title 'Volume optimization' -Body $rows -Note 'Never defragment an SSD. This step reads the media type and picks the right operation per drive.'
+        Add-MaintSection -Title 'Volume optimization' -Body $rows -Note 'TRIM on SSDs, defrag on healthy spinning disks, and nothing at all on a disk whose media or health cannot be positively identified. Never defragment an SSD, and never defragment a failing disk.'
     }
 
-    Invoke-MaintStep 'Read-only filesystem scan' -Key 'chkdsk' {
+    $null = Invoke-MaintStep 'Read-only filesystem scan' -Key 'chkdsk' {
         $rows = @()
         foreach ($vol in (Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' })) {
             if (-not $PSCmdlet.ShouldProcess("$($vol.DriveLetter):", 'chkdsk scan')) { continue }
@@ -975,7 +1181,7 @@ if ($isDeep) {
         Add-MaintSection -Title 'Filesystem scan' -Body $rows
     }
 
-    Invoke-MaintStep 'Storage report: largest folders' -Key 'storage' {
+    $null = Invoke-MaintStep 'Storage report: largest folders' -Key 'storage' {
         $rows = @()
         foreach ($d in (Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue)) {
             $drive = $d.DeviceID
@@ -998,25 +1204,31 @@ if ($isDeep) {
         Add-MaintSection -Title 'Largest folders' -Body $rows
     }
 
-    Invoke-MaintStep 'Regenerate debloat candidate report' -Key 'debloat' {
+    $null = Invoke-MaintStep 'Regenerate debloat candidate report' -Key 'debloat' {
         if ((Get-ConfigValue $cfg.debloat 'reportOnDeepRun' $true) -ne $true) { return }
         $gen = Join-Path $PSScriptRoot 'New-DebloatReport.ps1'
         if (-not (Test-Path -LiteralPath $gen)) {
             Write-MaintLog '  New-DebloatReport.ps1 not found, skipping' 'WARN'
             return
         }
-        $out = Get-ConfigValue $cfg.debloat 'reportPath' (Join-Path $reportDir 'debloat-candidates.csv')
-        if ($PSCmdlet.ShouldProcess($out, 'generate debloat report')) {
-            & $gen -OutputPath $out -Quiet
-            Write-MaintLog "  debloat candidates written to $out" 'OK'
-            Add-MaintFinding -Title 'Debloat report refreshed' -Detail "Review $out, delete the rows for anything you want to KEEP, then run Invoke-Debloat.ps1." -Severity 'Info'
+        $out    = Get-ConfigValue $cfg.debloat 'reportPath' (Join-Path $reportDir 'debloat-candidates.csv')
+        $policy = Get-ConfigValue $cfg.debloat 'policy' 'Balanced'
+        $days   = [int](Get-ConfigValue $cfg.debloat 'unusedAfterDays' 14)
+        if ($policy -notin @('Balanced', 'Aggressive')) {
+            Write-MaintLog "  debloat.policy '$policy' is not Balanced or Aggressive, using Balanced" 'WARN'
+            $policy = 'Balanced'
+        }
+        if ($PSCmdlet.ShouldProcess($out, "generate debloat report ($policy)")) {
+            & $gen -OutputPath $out -Policy $policy -UnusedAfterDays $days -Quiet
+            Write-MaintLog "  debloat candidates written to $out (policy: $policy, $days-day window)" 'OK'
+            Add-MaintFinding -Title 'Debloat report refreshed' -Detail "Policy: $policy. Review $out, set Decision to KEEP for anything you want to keep, then run Invoke-Debloat.ps1." -Severity 'Info'
         }
     }
 }
 
 # =========================================================== 10. event log review
 
-Invoke-MaintStep 'Event log review' -Key 'eventlog' {
+$null = Invoke-MaintStep 'Event log review' -Key 'eventlog' {
     $hours = [int](Get-ConfigValue $cfg.health 'eventLogLookbackHours' 26)
     $rows = @()
     try {
@@ -1084,6 +1296,9 @@ if (-not $WhatIfPreference) {
         findingsWarning  = @($findings | Where-Object { $_.Severity -eq 'Warning' }).Count
         criticalTitles   = @($findings | Where-Object { $_.Severity -eq 'Critical' } | ForEach-Object { $_.Title })
         diskFree         = (Get-ConfigValue $state 'diskFree' @{})
+        temperatures     = $script:Temperatures.ToArray()
+        wheaCorrected    = $script:WheaCorrected
+        wheaFatal        = $script:WheaFatal
         driveHealth      = $script:DriveHealth.ToArray()
         updatesInstalled = $script:UpdatesInstalled
         serversStopped   = @($stopped | ForEach-Object { $_.name })
@@ -1092,7 +1307,7 @@ if (-not $WhatIfPreference) {
 }
 
 if ($isDeep) {
-    Invoke-MaintStep 'Compact report history' -Key 'history' {
+    $null = Invoke-MaintStep 'Compact report history' -Key 'history' {
         $rcfg = Get-ConfigValue $cfg 'reports'
         Compress-MaintHistory -HistoryPath $historyPath -ReportDir $reportDir `
             -KeepFullReports ([int](Get-ConfigValue $rcfg 'keepFullReports' 14)) `
@@ -1114,12 +1329,34 @@ Write-MaintLog '================================================================
 # =========================================================== 12. reboot or restart
 
 if ($willReboot) {
+
+    # The memory test runs before Windows loads, so it can only ride along with a reboot
+    # the machine was already going to do. Queued last, immediately before the restart,
+    # so nothing after this point can change its mind.
+    if ($isDeep) {
+        $null = Invoke-MaintStep 'Queue memory diagnostic for next boot' -Key 'memtest' {
+            if ((Get-ConfigValue $cfg.memoryDiagnostic 'enabled' $true) -ne $true) {
+                Write-MaintLog '  disabled in config'
+                return
+            }
+            $mix = Get-ConfigValue $cfg.memoryDiagnostic 'testMix' 'Standard'
+            if (Request-MemoryDiagnostic -TestMix $mix -WhatIf:$WhatIfPreference) {
+                Write-MaintLog "  queued ($mix mix, single pass) - runs at the next boot, before Windows loads" 'OK'
+                Add-MaintFinding -Title 'Memory diagnostic queued' -Detail "Runs during tonight's restart, before Windows loads. On 64 GB expect it to add roughly 15-30 minutes, during which servers stay down. The result appears in tomorrow's briefing." -Severity 'Info'
+            } else {
+                Write-MaintLog '  could not queue the memory diagnostic' 'WARN'
+            }
+        }
+    }
+
     Write-MaintLog 'Rebooting in 60 seconds. Servers come back via the ServerOps boot task.' 'WARN'
     if ($PSCmdlet.ShouldProcess($env:COMPUTERNAME, 'reboot')) {
         & shutdown.exe /r /t 60 /c "ServerOps scheduled maintenance reboot" /d p:4:1
     }
+} elseif (-not $SkipServers -and $stopped.Count -eq 0) {
+    Remove-MaintenanceLock -Path $lockPath -WhatIf:$WhatIfPreference
 } elseif (-not $SkipServers -and $stopped.Count -gt 0) {
-    Invoke-MaintStep 'Restart game servers' -Key 'servers' {
+    $null = Invoke-MaintStep 'Restart game servers' -Key 'servers' {
         foreach ($s in $stopped) {
             if (Start-GameServer -Definition $s -WhatIf:$WhatIfPreference) {
                 Write-MaintLog "$($s.name) is back up." 'OK'
@@ -1129,6 +1366,9 @@ if ($willReboot) {
             }
         }
     }
+    # Servers are back, so the watchdog can resume owning them again.
+    Remove-MaintenanceLock -Path $lockPath -WhatIf:$WhatIfPreference
+
     # Re-save the report so late findings are captured.
     Save-MaintReport -Path $reportPath -Title "$runMode Maintenance - $env:COMPUTERNAME" | Out-Null
     try { Copy-Item -LiteralPath $reportPath -Destination (Join-Path $reportDir 'latest.html') -Force -ErrorAction SilentlyContinue } catch { }

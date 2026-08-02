@@ -562,7 +562,200 @@ function Wait-ServerHealthy {
     return $false
 }
 
+function Get-SteamCmd {
+    <#
+    .SYNOPSIS
+        Full path to steamcmd.exe, installing it if necessary.
+    .DESCRIPTION
+        Resolution order: explicit path from config, then places it commonly already
+        lives, then a fresh install into $ToolRoot\steamcmd from Valve's canonical zip.
+        steamcmd is a ~5 MB self-updating bootstrapper, so installing it is cheap and
+        one-time. Returns $null (with a logged reason) rather than throwing - a failed
+        update check must never stop a server from starting.
+    #>
+    param(
+        [string]$ConfiguredPath,
+        [Parameter(Mandatory)][string]$ToolRoot
+    )
+
+    # Built defensively: any root here can be null (missing env var, no config), and
+    # Join-Path throws on a null root before Test-Path ever gets a look.
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($ConfiguredPath) { $candidates.Add($ConfiguredPath) }
+    $candidates.Add((Join-Path $ToolRoot 'steamcmd\steamcmd.exe'))
+    $candidates.Add('C:\steamcmd\steamcmd.exe')
+    if ($env:ProgramData) { $candidates.Add((Join-Path $env:ProgramData 'ServerOps\steamcmd\steamcmd.exe')) }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c)) { return $c }
+    }
+
+    $dest = Join-Path $ToolRoot 'steamcmd'
+    $exe  = Join-Path $dest 'steamcmd.exe'
+    Write-SrvLog "steamcmd not found, installing to $dest"
+    try {
+        if (-not (Test-Path -LiteralPath $dest)) { New-Item -ItemType Directory -Path $dest -Force | Out-Null }
+        $zip = Join-Path $dest 'steamcmd.zip'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri 'https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip' `
+            -OutFile $zip -UseBasicParsing -TimeoutSec 120
+        Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force
+        Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $exe) {
+            Write-SrvLog 'steamcmd installed.' 'OK'
+            return $exe
+        }
+        Write-SrvLog 'steamcmd zip extracted but steamcmd.exe is missing from it.' 'WARN'
+    } catch {
+        Write-SrvLog "steamcmd install failed: $($_.Exception.Message)" 'WARN'
+    }
+    return $null
+}
+
+function Update-GameServer {
+    <#
+    .SYNOPSIS
+        Checks for and applies a server update, per the definition's update block.
+    .DESCRIPTION
+        Only ever called while the server is stopped - the boot path runs it before
+        Start-GameServer, which is the one moment the files are guaranteed not to be
+        in use. A crash-recovery restart deliberately does NOT update: when players
+        are waiting, getting the server back beats getting it current.
+
+        Methods:
+          steamcmd  +force_install_dir <dir> +login anonymous +app_update <appId>
+                    'validate' is added automatically on the first run against an
+                    install steamcmd has not managed before (it checksums existing
+                    files and fetches only differences, so adopting a Steam-client
+                    install does not mean redownloading it), or when the config asks.
+          script    run an arbitrary updater script/bat, exit code 0 = success.
+          none      explicit opt-out; absence of an update block means the same.
+
+        Returns $true if the server is up to date (updated, or already current),
+        $false if the check failed. Callers should start the server either way.
+    #>
+    param(
+        [Parameter(Mandatory)]$Definition,
+        [Parameter(Mandatory)][string]$ToolRoot,
+        [switch]$WhatIf
+    )
+
+    $name = $Definition.name
+    $upd  = $Definition.update
+    if (-not $upd) { return $true }
+    $method = Get-ConfigValue $upd 'method' 'none'
+    if ($method -eq 'none') { return $true }
+
+    if (Test-ServerRunning -Definition $Definition) {
+        Write-SrvLog "$name is running - skipping the update check, files are in use." 'WARN'
+        return $false
+    }
+
+    $timeoutMin = [double](Get-ConfigValue $upd 'timeoutMinutes' 45)
+
+    switch ($method) {
+        'steamcmd' {
+            $appId = "$(Get-ConfigValue $upd 'appId' '')"
+            $dir   = Get-ConfigValue $upd 'installDir' ''
+            if (-not $appId -or -not $dir) {
+                Write-SrvLog "$name update block needs both appId and installDir." 'WARN'
+                return $false
+            }
+            if (-not (Test-Path -LiteralPath $dir)) {
+                Write-SrvLog "$name installDir does not exist: $dir" 'WARN'
+                return $false
+            }
+            $steamcmd = Get-SteamCmd -ConfiguredPath (Get-ConfigValue $upd 'steamcmdPath' '') -ToolRoot $ToolRoot
+            if (-not $steamcmd) { return $false }
+
+            # First run against an install steamcmd has never managed: validate, so it
+            # adopts the existing files instead of assuming nothing is there.
+            $manifest = Join-Path $dir ("steamapps\appmanifest_{0}.acf" -f $appId)
+            $validate = (Get-ConfigValue $upd 'validate' $false) -eq $true -or -not (Test-Path -LiteralPath $manifest)
+
+            $updArg = "+app_update $appId"
+            if ($validate) { $updArg += ' validate' }
+            $arguments = "+@ShutdownOnFailedCommand 1 +force_install_dir `"$dir`" +login anonymous $updArg +quit"
+
+            if ($WhatIf) {
+                Write-SrvLog "WhatIf: would run steamcmd $arguments"
+                return $true
+            }
+
+            Write-SrvLog "$name update check via steamcmd (app $appId$(if ($validate) { ', validating' }))..."
+            $outFile = Join-Path $ToolRoot ("steamcmd-{0}.log" -f ($name -replace '[^\w-]', '_'))
+            try {
+                $sp = @{ FilePath = $steamcmd; ArgumentList = $arguments
+                         RedirectStandardOutput = $outFile; PassThru = $true }
+                # -WindowStyle exists only on Windows; $env:OS is the check that also
+                # holds on PS 5.1, where $IsWindows is undefined.
+                if ($env:OS -eq 'Windows_NT') { $sp.WindowStyle = 'Hidden' }
+                $p = Start-Process @sp
+                if (-not $p.WaitForExit([int]($timeoutMin * 60000))) {
+                    Write-SrvLog "$name update did not finish within $timeoutMin minutes - killing steamcmd. The server will start on its current build." 'WARN'
+                    try { $p.Kill() } catch { }
+                    return $false
+                }
+            } catch {
+                Write-SrvLog "$name steamcmd launch failed: $($_.Exception.Message)" 'WARN'
+                return $false
+            }
+
+            # steamcmd exit codes are unreliable (7 can mean success), so trust its own
+            # words in the transcript over the number it exits with.
+            $tail = ''
+            try { $tail = (Get-Content -LiteralPath $outFile -Tail 40 -ErrorAction Stop) -join "`n" } catch { }
+            if ($tail -match "fully installed|already up to date") {
+                Write-SrvLog "$name is up to date." 'OK'
+                return $true
+            }
+            Write-SrvLog "$name update finished with exit code $($p.ExitCode) but no success line - check $outFile. Starting on the current build." 'WARN'
+            return $false
+        }
+        'script' {
+            $path = Get-ConfigValue $upd 'path' ''
+            if (-not $path -or -not (Test-Path -LiteralPath $path)) {
+                Write-SrvLog "$name update script not found: $path" 'WARN'
+                return $false
+            }
+            if ($WhatIf) {
+                Write-SrvLog "WhatIf: would run update script $path"
+                return $true
+            }
+            Write-SrvLog "$name update via script: $path"
+            try {
+                # Splatted because Start-Process rejects an EMPTY -ArgumentList outright,
+                # and most updater scripts take no arguments.
+                $sp = @{
+                    FilePath         = $path
+                    WorkingDirectory = (Split-Path -Path $path -Parent)
+                    PassThru         = $true
+                }
+                if ($env:OS -eq 'Windows_NT') { $sp.WindowStyle = 'Hidden' }
+                $scriptArgs = Get-ConfigValue $upd 'args' ''
+                if ($scriptArgs) { $sp.ArgumentList = $scriptArgs }
+                $p = Start-Process @sp
+                if (-not $p.WaitForExit([int]($timeoutMin * 60000))) {
+                    Write-SrvLog "$name update script timed out after $timeoutMin minutes." 'WARN'
+                    try { $p.Kill() } catch { }
+                    return $false
+                }
+                if ($p.ExitCode -eq 0) { Write-SrvLog "$name update script finished." 'OK'; return $true }
+                Write-SrvLog "$name update script exited $($p.ExitCode)." 'WARN'
+                return $false
+            } catch {
+                Write-SrvLog "$name update script failed: $($_.Exception.Message)" 'WARN'
+                return $false
+            }
+        }
+        default {
+            Write-SrvLog "$name has unknown update method '$method' - expected steamcmd, script, or none." 'WARN'
+            return $false
+        }
+    }
+}
+
 Export-ModuleMember -Function Get-ServerDefinition, Get-ServerProcess, Test-ServerRunning,
                               Stop-GameServer, Start-GameServer, Wait-ServerHealthy,
                               Get-ServerPlayerCount, Invoke-ServerRcon, Invoke-ServerRestApi,
-                              Resolve-ServerPassword, Get-ConfigValue
+                              Resolve-ServerPassword, Get-ConfigValue,
+                              Update-GameServer, Get-SteamCmd

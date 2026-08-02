@@ -19,15 +19,27 @@
 
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [string]$ServersConfigPath = (Join-Path $PSScriptRoot 'config\servers.json'),
-    [string]$LogPath = (Join-Path $PSScriptRoot 'logs\start-servers.log'),
+    [string]$ServersConfigPath,
+    [string]$LogPath,
     # Deliberately longer than any watchdog's first poll. If a per-game watchdog is also
     # running with crash recovery, it wins the race and this run harmlessly finds the
     # server already up. Both paths are idempotent, so either order is safe.
     [int]$Wait = 90,
     [string]$Only,
-    [switch]$NoBriefing
+    [switch]$NoBriefing,
+    # Bring servers up on whatever build they have, without the steamcmd check. For
+    # manual restarts where speed matters more than freshness.
+    [switch]$SkipUpdates
 )
+# --- $PSScriptRoot-based defaults ------------------------------------------------
+# Resolved here rather than in param(): Windows PowerShell 5.1 binds parameter
+# defaults before $PSScriptRoot exists when this script is launched via
+# `powershell.exe -File`, which made these blow up at binding time (and silently
+# killed the scheduled tasks). Doing it in the body behaves the same under -File,
+# -Command and dot-sourcing.
+if ([string]::IsNullOrEmpty($ServersConfigPath)) { $ServersConfigPath = (Join-Path $PSScriptRoot 'config\servers.json') }
+if ([string]::IsNullOrEmpty($LogPath)) { $LogPath = (Join-Path $PSScriptRoot 'logs\start-servers.log') }
+
 
 $ErrorActionPreference = 'Continue'
 
@@ -55,17 +67,36 @@ if ($targets.Count -eq 0) {
 
 Write-MaintLog "$($targets.Count) server(s) to bring up."
 
+$toolRoot = Join-Path $PSScriptRoot 'tools'
+if (-not (Test-Path -LiteralPath $toolRoot)) {
+    New-Item -ItemType Directory -Path $toolRoot -Force | Out-Null
+}
+
 foreach ($s in $targets) {
     if (Test-ServerRunning -Definition $s) {
         Write-MaintLog "$($s.name) is already running, skipping." 'INFO'
         continue
     }
+
+    # Update BEFORE start: boot is the one moment the server is guaranteed down and its
+    # files free, so this is where "check for updates whenever the machine reboots"
+    # lives. An update failure never blocks the start - a slightly stale server that is
+    # up beats a current one that is not. (-SkipUpdates for a fast manual bring-up.)
+    if (-not $SkipUpdates) {
+        $null = Update-GameServer -Definition $s -ToolRoot $toolRoot -WhatIf:$WhatIfPreference
+    }
+
     if (Start-GameServer -Definition $s -WhatIf:$WhatIfPreference) {
         Write-MaintLog "$($s.name) is up." 'OK'
     } else {
         Write-MaintLog "$($s.name) FAILED to start." 'FAIL'
     }
 }
+
+# Maintenance held this across the reboot so no watchdog would mistake the deliberate
+# downtime for a crash. Servers are up now, so hand ownership back.
+$lockPath = Join-Path (Split-Path -Path $LogPath -Parent) 'maintenance.lock'
+Remove-MaintenanceLock -Path $lockPath -WhatIf:$WhatIfPreference
 
 Write-MaintLog '--- ServerOps boot start complete ---'
 

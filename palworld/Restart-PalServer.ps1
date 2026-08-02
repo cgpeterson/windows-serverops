@@ -17,13 +17,19 @@ param(
     # PalWorldSettings.ini below, so it lives in exactly one place and never
     # ends up committed to source control.
     [string]   $AdminPassword,
-    [string]   $ServerExe     = 'C:\SteamLibrary\steamapps\common\PalServer\PalServer.exe',
+    [string]   $ServerExe     = 'C:\PalServer\PalServer.exe',
     [string[]] $ServerArgs    = @(),
     [int]      $WarnSeconds   = 300,   # warning window when players are online
     [int]      $FinalSeconds  = 60,    # countdown handed to /shutdown
     [int]      $ExitTimeout   = 120,   # grace period before force killing
-    [string]   $LogPath       = (Join-Path $PSScriptRoot 'restart.log')
+    [string]   $LogPath
 )
+
+# Resolved here rather than in param(): Windows PowerShell 5.1 binds parameter defaults
+# before $PSScriptRoot exists when this script is launched via `powershell.exe -File`,
+# which kills it at binding time. Doing it in the body keeps the default portable and
+# works under -File, -Command and dot-sourcing alike.
+if ([string]::IsNullOrEmpty($LogPath)) { $LogPath = Join-Path $PSScriptRoot 'restart.log' }
 
 # Resolve the admin password from PalWorldSettings.ini unless one was passed in.
 # Order: explicit parameter, then PALSERVER_ADMIN_PASSWORD, then the ini.

@@ -18,13 +18,13 @@
         .\Palworld-Watchdog.ps1 -RunOnce -WhatIf
 
     Then as a startup task:
-        powershell.exe -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\ServerOps\palworld\Palworld-Watchdog.ps1"
+        powershell.exe -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\PalServerTools\Palworld-Watchdog.ps1"
 #>
 
 [CmdletBinding(SupportsShouldProcess)]
 param(
     # The existing restart script. All shutdown/relaunch logic lives there.
-    [string] $RestartScript = 'C:\ServerOps\palworld\Restart-PalServer.ps1',
+    [string] $RestartScript = 'C:\PalServerTools\Restart-PalServer.ps1',
 
     # Extra arguments forwarded to it. Empty means "use its own defaults".
     [string[]] $RestartScriptArgs = @(),
@@ -62,11 +62,24 @@ param(
 
     # Read from PalWorldSettings.ini if not supplied.
     [string] $AdminPassword,
-    [string] $ServerRoot = 'C:\SteamLibrary\steamapps\common\PalServer',
+    [string] $ServerRoot = 'C:\PalServer',
 
-    [string] $LogPath = 'C:\ServerOps\palworld\watchdog.log',
+    # Written by ServerOps while it owns the servers. While this exists and is fresh,
+    # a missing server process means scheduled maintenance, not a crash.
+    [string] $MaintenanceLockPath,
+    [int]    $MaintenanceLockMaxAgeMinutes = 90,
+
+    [string] $LogPath = 'C:\PalServerTools\watchdog.log',
     [switch] $RunOnce
 )
+# --- $PSScriptRoot-based defaults ------------------------------------------------
+# Resolved here rather than in param(): Windows PowerShell 5.1 binds parameter
+# defaults before $PSScriptRoot exists when this script is launched via
+# `powershell.exe -File`, which made these blow up at binding time (and silently
+# killed the scheduled tasks). Doing it in the body behaves the same under -File,
+# -Command and dot-sourcing.
+if ([string]::IsNullOrEmpty($MaintenanceLockPath)) { $MaintenanceLockPath = (Join-Path $PSScriptRoot 'ServerOps\logs\maintenance.lock') }
+
 
 $ErrorActionPreference = 'Continue'
 
@@ -124,6 +137,29 @@ function Get-OnlineCount {
     } catch {
         return -1
     }
+}
+
+function Test-MaintenanceRunning {
+    <#
+        True while ServerOps has the servers stopped deliberately.
+
+        Without this the watchdog polls at 02:05, finds no server process, calls it a
+        crash and restarts the server in the middle of the backup - which then captures
+        a live save, and leaves the server running into the maintenance reboot where it
+        dies ungracefully. The lock is what tells the two systems apart.
+
+        A stale lock is ignored, so a maintenance run that dies without releasing it
+        cannot silently disable crash recovery for good.
+    #>
+    if (-not $MaintenanceLockPath -or -not (Test-Path -LiteralPath $MaintenanceLockPath)) { return $false }
+    try {
+        $age = ((Get-Date) - (Get-Item -LiteralPath $MaintenanceLockPath).LastWriteTime).TotalMinutes
+        if ($age -ge $MaintenanceLockMaxAgeMinutes) {
+            Write-Log ("Maintenance lock is {0:N0} min old - treating as stale and ignoring it." -f $age)
+            return $false
+        }
+        return $true
+    } catch { return $false }
 }
 
 function Get-ServerProcess {
@@ -205,6 +241,12 @@ if ($script:LastRestart) { Write-Log ("Last watchdog restart on record: {0}" -f 
 
 do {
     $proc = Get-ServerProcess
+
+    if (Test-MaintenanceRunning) {
+        Write-Log 'ServerOps maintenance is running and owns the servers. Standing down this cycle.'
+        if (-not $RunOnce) { Start-Sleep -Seconds ($CheckIntervalMinutes * 60) }
+        continue
+    }
 
     if (-not $proc) {
         if ($NoAutoStart) {
