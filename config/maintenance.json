@@ -75,12 +75,25 @@
     "creepRecentRuns": 7,
     "creepBaselineRuns": 21,
     "creepMinimumRuns": 14,
+    "_thresholds_comment": "Per component kind, because 70 C is unremarkable on a GPU and alarming on a spinning disk. NVMe is its OWN kind, not a Drive with a special case applied afterwards: it runs far hotter by design and does not throttle until around 80 C. That separation is load-bearing. NVMe used to be detected by a regex over the model name, which produced a reading still labelled 'Drive' - so this Drive band silently cancelled the NVMe band on every run, and a 70 C NVMe under load reported Critical while doing nothing unusual. The kind now comes from the storage bus type, so the two bands cannot overwrite one another.",
     "thresholds": {
       "CPU":   { "warn": 80, "crit": 92 },
       "GPU":   { "warn": 80, "crit": 88 },
       "Board": { "warn": 60, "crit": 70 },
-      "Drive": { "warn": 50, "crit": 60 }
+      "Drive": { "warn": 50, "crit": 60 },
+      "NVMe":  { "warn": 70, "crit": 80 }
     }
+  },
+
+  "endurance": {
+    "_comment": "On a DRAM-less consumer NVMe doing 24/7 work, write endurance is the likely limiting factor on lifespan - ahead of temperature, ahead of mechanical failure. Wear is trended across runs and extrapolated to a projected exhaustion date. projectionMinimumDays refuses to guess until the wear figure has actually moved and enough time has passed to measure the rate; on a healthy drive that can take months, and saying 'not enough data yet' for a year is more honest than inventing a date from two identical readings. Storage timeout and reset events are counted separately from the general event log because they are the leading indicator of a drive failing - they show up months before anything else looks wrong.",
+    "enabled": true,
+    "projectionMinimumDays": 30,
+    "wearWarnPercent": 80,
+    "wearCriticalPercent": 90,
+    "checkStorageErrors": true,
+    "checkUnexpectedShutdowns": true,
+    "unexpectedShutdownWarnCount": 3
   },
 
   "memoryDiagnostic": {
@@ -136,6 +149,8 @@
   },
 
   "debloat": {
+    "_comment_freshness": "The candidate list used to regenerate only on the fortnightly deep run, so a list up to 14 days old described a machine that had changed underneath it. The evidence is in debloat-candidates.results.csv, which is dominated by 'not found - already gone': entries were removed by hand, or by a Windows update, between the list being built and being applied. It now regenerates on ANY run once it is older than staleAfterDays, and the apply step drops rows whose target has already vanished instead of reporting each one as a failure.",
+    "staleAfterDays": 3,
     "reportOnDeepRun": true,
     "reportPath": "",
     "_comment_policy": "Balanced = no launch record means keep. Aggressive = no launch record means remove, except dev tooling, games in the play window, hardware control panels, and named keeps.",
