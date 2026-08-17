@@ -22,7 +22,22 @@ param(
     [int]      $WarnSeconds   = 300,   # warning window when players are online
     [int]      $FinalSeconds  = 60,    # countdown handed to /shutdown
     [int]      $ExitTimeout   = 120,   # grace period before force killing
-    [string]   $LogPath
+    [string]   $LogPath,
+
+    # Check for a game update while the server is down. On by default: the window
+    # between "process exited" and "relaunch" is the only moment the install files are
+    # free, so a restart is the natural place for this. Previously updates only ever
+    # happened at boot, via ServerOps Start Servers, which meant a machine that never
+    # rebooted never picked up a patch.
+    #
+    # -SkipUpdate is for the watchdog's crash-recovery path: when the server is down
+    # unexpectedly and players are waiting, getting it back up beats getting it current.
+    [switch]   $SkipUpdate,
+
+    # Where the ServerOps definitions live. The appId, install dir and timeout come from
+    # servers.json rather than being duplicated here, so there is one place to change
+    # them. If this is missing the update step is skipped, not fatal.
+    [string]   $ServerOpsRoot
 )
 
 # Resolved here rather than in param(): Windows PowerShell 5.1 binds parameter defaults
@@ -30,6 +45,7 @@ param(
 # which kills it at binding time. Doing it in the body keeps the default portable and
 # works under -File, -Command and dot-sourcing alike.
 if ([string]::IsNullOrEmpty($LogPath)) { $LogPath = Join-Path $PSScriptRoot 'restart.log' }
+if ([string]::IsNullOrEmpty($ServerOpsRoot)) { $ServerOpsRoot = Join-Path $PSScriptRoot 'ServerOps' }
 
 # Resolve the admin password from PalWorldSettings.ini unless one was passed in.
 # Order: explicit parameter, then PALSERVER_ADMIN_PASSWORD, then the ini.
@@ -158,6 +174,79 @@ else {
 }
 
 Start-Sleep -Seconds 5
+
+# ------------------------------------------------------------------------- update check
+# The server is confirmed down and its files are free. This is the only safe window in
+# the whole restart, so the update goes here rather than anywhere else.
+#
+# Failure posture matches ServerOps deliberately: nothing below can stop the relaunch.
+# A slightly stale server that is up beats a current one that is not, so every failure
+# path here logs and falls through to the launch.
+if ($SkipUpdate) {
+    Write-Log 'Update check skipped (-SkipUpdate).'
+}
+else {
+    $srvModule  = Join-Path $ServerOpsRoot 'Modules\ServerControl.psm1'
+    $srvConfig  = Join-Path $ServerOpsRoot 'config\servers.json'
+
+    if (-not (Test-Path -LiteralPath $srvModule) -or -not (Test-Path -LiteralPath $srvConfig)) {
+        Write-Log "ServerOps not found under $ServerOpsRoot. Skipping the update check."
+    }
+    else {
+        try {
+            # ServerControl logs through its private Write-SrvLog, which forwards to
+            # Write-MaintLog when one exists and falls back to Write-Host otherwise.
+            # Defining that shim routes the module's output into restart.log instead of
+            # it vanishing into a scheduled task's discarded stdout.
+            #
+            # It has to be global:. Command lookup from inside a module walks the
+            # module's own scope and then the global one - it never sees this script's
+            # scope, so a plain `function Write-MaintLog` here is silently ignored.
+            # (Start-Servers.ps1 gets this for free because MaintenanceCore.psm1 exports
+            # a real Write-MaintLog into the session.) For the same reason the body
+            # cannot call Write-Log or read $LogPath directly, hence the global.
+            $global:PalRestartLogPath = $LogPath
+            function global:Write-MaintLog {
+                param([string]$Message, [string]$Level = 'INFO')
+                $line = '{0}  [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level.Trim(), $Message
+                Write-Host $line
+                try { Add-Content -Path $global:PalRestartLogPath -Value $line -ErrorAction Stop } catch { }
+            }
+
+            Import-Module $srvModule -Force -ErrorAction Stop
+
+            $def = @(Get-ServerDefinition -ConfigPath $srvConfig) |
+                       Where-Object { $_.name -eq 'Palworld' } | Select-Object -First 1
+
+            if (-not $def) {
+                Write-Log 'No Palworld entry in servers.json. Skipping the update check.'
+            }
+            else {
+                $toolRoot = Join-Path $ServerOpsRoot 'tools'
+                if (-not (Test-Path -LiteralPath $toolRoot)) {
+                    New-Item -ItemType Directory -Path $toolRoot -Force | Out-Null
+                }
+                Write-Log 'Checking for a game update.'
+                if (Update-GameServer -Definition $def -ToolRoot $toolRoot) {
+                    Write-Log 'Update check finished.'
+                } else {
+                    Write-Log 'Update check reported a problem. Launching the existing build anyway.'
+                }
+            }
+        }
+        catch {
+            Write-Log "Update check failed: $($_.Exception.Message). Launching the existing build anyway."
+        }
+        finally {
+            # The watchdog calls this script repeatedly from one long-lived process, so
+            # the global shim would otherwise outlive the run that needed it.
+            # 'Function:\name' is the form that actually deletes: the provider has no
+            # scope qualifiers, so 'function:global:name' silently matches nothing.
+            Remove-Item -Path 'Function:\Write-MaintLog' -Force -ErrorAction SilentlyContinue
+            Remove-Variable -Name 'PalRestartLogPath' -Scope Global -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 
 if (-not (Test-Path $ServerExe)) {
     Write-Log "ServerExe not found at $ServerExe. Nothing launched, fix the path."

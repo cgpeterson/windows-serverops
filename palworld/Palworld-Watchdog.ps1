@@ -210,14 +210,23 @@ function Get-LastWatchdogRestart {
 }
 
 function Invoke-RestartScript {
-    param([string] $Reason)
+    param(
+        [string] $Reason,
+        # Restart-PalServer.ps1 checks for a game update while the server is down. That
+        # is right for a planned restart, wrong for crash recovery: the server is
+        # already unexpectedly down and players are waiting, so a steamcmd round trip
+        # is time the outage does not need. Callers recovering from a crash pass this.
+        [switch] $SkipUpdate
+    )
     if (-not (Test-Path -LiteralPath $RestartScript)) {
         Write-Log "Restart script not found at $RestartScript. Nothing done."
         return
     }
+    $extra = @($RestartScriptArgs)
+    if ($SkipUpdate) { $extra += '-SkipUpdate' }
     Write-Log "Handing off to $RestartScript"
     try {
-        & $RestartScript @RestartScriptArgs
+        & $RestartScript @extra
         Write-Log 'Restart script finished.'
     } catch {
         Write-Log "Restart script failed: $($_.Exception.Message)"
@@ -264,7 +273,7 @@ do {
             if ($PSCmdlet.ShouldProcess('Palworld server', 'restart after crash')) {
                 Write-Log 'RESTART TRIGGERED: server process not running'
                 $script:LastRestart = Get-Date
-                Invoke-RestartScript -Reason 'crash recovery'
+                Invoke-RestartScript -Reason 'crash recovery' -SkipUpdate
             }
         }
     }
