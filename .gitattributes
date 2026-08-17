@@ -1,0 +1,16 @@
+# Without this, every file that round-trips through the live tree shows up as a
+# whole-file diff. Three of the tracked files were doing exactly that: identical
+# content, identical line counts, byte-size differences equal to the line count.
+#
+# PowerShell on Windows is CRLF by convention and the scheduled tasks run it under
+# Windows PowerShell 5.1, so normalise to LF in the repo and check out CRLF.
+* text=auto eol=crlf
+
+# Generated samples and reports are compared byte-for-byte when regenerated.
+*.html  text eol=crlf
+*.csv   text eol=crlf
+
+# Never touched by a human, never diffed usefully.
+*.zip   binary
+*.png   binary
+*.ico   binary

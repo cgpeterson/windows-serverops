@@ -30,3 +30,9 @@ debloat-candidates*.csv
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Machine-specific configuration and state. This is the folder that makes a
+# rebuild cheap: back it up, restore it onto a fresh clone, and the machine is
+# configured. It must never be committed - it carries plugin roots, tuned
+# thresholds, and a security baseline listing local admins and listening ports.
+profile/
