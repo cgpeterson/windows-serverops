@@ -62,7 +62,29 @@ function Add-MaintFinding {
     Write-MaintLog "FINDING [$Severity] $Title - $Detail" $level
 }
 
-function Get-MaintFindings { return $script:Findings }
+function Get-MaintFindings {
+    <#
+    .SYNOPSIS
+        Every finding recorded so far, always as an array.
+
+    .DESCRIPTION
+        .ToArray() rather than returning the List, and it is load-bearing. PowerShell
+        unrolls a collection on return, so a List holding one item comes back as a bare
+        object - and .Count on a PSCustomObject is $null in 5.1, not 1. Every
+        `if ($findings.Count -gt 0)` then evaluates $null -gt 0, which is false, and the
+        report silently omits the single finding that mattered.
+
+        That is exactly what happened: a run with one finding rendered a report with no
+        findings section at all.
+
+        The leading comma is the other half of the fix. .ToArray() alone is not enough,
+        because PowerShell unrolls a returned array as well - a one-element array still
+        arrives as a bare object. `return , $array` wraps it so that exactly one array
+        comes back regardless of how many items it holds.
+    #>
+    [CmdletBinding()] param()
+    return , $script:Findings.ToArray()
+}
 
 function Add-MaintSection {
     <#
@@ -79,7 +101,15 @@ function Add-MaintSection {
     $script:Sections.Add([pscustomobject]@{ Title = $Title; Body = $Body; Note = $Note })
 }
 
-function Get-MaintSections { return $script:Sections }
+function Get-MaintSections {
+    <#
+    .SYNOPSIS
+        Every section recorded so far, always as an array. See Get-MaintFindings for why
+        this is .ToArray() and not the List itself.
+    #>
+    [CmdletBinding()] param()
+    return , $script:Sections.ToArray()
+}
 
 function Add-MaintFreed {
     [CmdletBinding()]
