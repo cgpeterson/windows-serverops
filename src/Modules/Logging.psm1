@@ -49,7 +49,7 @@ function Initialize-MaintLog {
             if ($ldir -and -not (Test-Path -LiteralPath $ldir)) {
                 New-Item -ItemType Directory -Path $ldir -Force | Out-Null
             }
-            Set-Content -LiteralPath $LivePath -Encoding UTF8 -ErrorAction Stop -Value (
+            Set-Content -LiteralPath $LivePath -Encoding UTF8 -ErrorAction Stop -WhatIf:$false -Value (
                 '=== run started {0} ({1}) - archive: {2} ===' -f `
                 (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Mode, $Path)
         } catch {
@@ -88,14 +88,20 @@ function Write-MaintLog {
     }
     Write-Host $line -ForegroundColor $color
 
+    # -WhatIf:$false throughout, deliberately. -WhatIf means "do not change the machine
+    # you are maintaining", and a log is not part of that machine - it is the record of
+    # what the run decided. Without this the preference propagates into every write and a
+    # dry run produces no log at all, while burying its actual output under a "What if:
+    # Performing the operation Add Content" line for each of its own log lines. The one
+    # mode whose entire purpose is to be read became the one mode you could not read.
     if ($script:LogPath) {
-        try { Add-Content -LiteralPath $script:LogPath -Value $line -ErrorAction Stop } catch { }
+        try { Add-Content -LiteralPath $script:LogPath -Value $line -ErrorAction Stop -WhatIf:$false } catch { }
     }
 
     # Mirrored, not moved: if the run dies the archive still holds everything written up
     # to that point, and the live file still shows where it stopped.
     if ($script:LiveLogPath) {
-        try { Add-Content -LiteralPath $script:LiveLogPath -Value $line -ErrorAction Stop } catch { }
+        try { Add-Content -LiteralPath $script:LiveLogPath -Value $line -ErrorAction Stop -WhatIf:$false } catch { }
     }
 }
 

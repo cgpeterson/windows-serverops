@@ -92,8 +92,22 @@ param(
     [string[]]$AlwaysKeep   = @(),
     [string[]]$AlwaysRemove = @(),
 
-    # Used to veto anything a configured game server depends on.
-    [string]$ServersConfigPath,
+    # Paths that must never be offered for removal, supplied by the caller.
+    #
+    # This used to read servers.json directly, which meant the debloat tooling had to
+    # understand game-server configuration to do its job. It no longer does: whoever
+    # owns a thing declares that it is protected, and this only has to honour the list.
+    #
+    # Two forms are accepted:
+    #   a directory path   - vetoes anything installed at or under it
+    #   ::name::Something  - vetoes by display-name substring
+    #
+    # The name form is powerful enough to be wrong, so only supply one for software
+    # that is actually configured to run. A disabled entry pointing at a real directory
+    # is a service that has been turned off and will be turned back on; a name veto
+    # derived from an example block once protected real, unplayed software the example
+    # had nothing to do with.
+    [string[]]$ProtectedPath = @(),
 
     [switch]$Quiet
 )
@@ -103,8 +117,9 @@ param(
 # `powershell.exe -File`, which made these blow up at binding time (and silently
 # killed the scheduled tasks). Doing it in the body behaves the same under -File,
 # -Command and dot-sourcing.
-if ([string]::IsNullOrEmpty($OutputPath)) { $OutputPath = (Join-Path $PSScriptRoot 'reports\debloat-candidates.csv') }
-if ([string]::IsNullOrEmpty($ServersConfigPath)) { $ServersConfigPath = (Join-Path $PSScriptRoot 'config\servers.json') }
+if ([string]::IsNullOrEmpty($OutputPath)) {
+    $OutputPath = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'reports\debloat-candidates.csv')
+}
 
 
 $ErrorActionPreference = 'Continue'
@@ -600,57 +615,6 @@ function Get-UserAssistIndex {
     return $index
 }
 
-function Get-ProtectedServerPath {
-    <#
-    .SYNOPSIS
-        Install paths that servers.json depends on.
-    .DESCRIPTION
-        A dedicated server is installed software that is never "played", so every
-        usage heuristic reads it as abandoned. Removing the Palworld dedicated server
-        because nobody launched it from Explorer in 14 days would be the single worst
-        thing this script could do, so the running configuration itself is the veto.
-
-        Scope matters as much as the veto. servers.json ships with disabled example
-        blocks, and a name veto derived from an example protects real software the
-        example has nothing to do with: a disabled "Conan Exiles" block was enough to
-        make an actual, unplayed Conan server look untouchable. So:
-
-          enabled  -> veto by name AND by path
-          disabled -> veto by path, and only where that path exists on disk
-
-        A disabled entry pointing at a real directory is a server you turned off and
-        will turn back on. A disabled entry pointing at nothing is documentation.
-    #>
-    param([string]$ServersConfigPath)
-    $paths = New-Object System.Collections.Generic.List[string]
-    if (-not (Test-Path -LiteralPath $ServersConfigPath)) { return $paths }
-    try {
-        $cfg = Get-Content -LiteralPath $ServersConfigPath -Raw | ConvertFrom-Json
-        foreach ($srv in @($cfg.servers)) {
-            $isEnabled = [bool]$srv.enabled
-
-            $candidates = New-Object System.Collections.Generic.List[string]
-            foreach ($v in @($srv.start.path, $srv.start.workingDirectory, $srv.stop.path)) {
-                if ($v) { $candidates.Add((Split-Path -Path $v -Parent)) }
-            }
-            foreach ($b in @($srv.backupPaths)) { if ($b) { $candidates.Add($b) } }
-            if ($srv.stop.api.passwordFromFile) {
-                $candidates.Add((Split-Path -Path $srv.stop.api.passwordFromFile -Parent))
-            }
-
-            foreach ($c in $candidates) {
-                if (-not $c) { continue }
-                if ($isEnabled -or (Test-Path -LiteralPath $c)) { $paths.Add($c) }
-            }
-
-            # A name veto is a substring match, which is powerful enough to be wrong.
-            # Only a server configured to actually run earns one.
-            if ($isEnabled -and $srv.name) { $paths.Add("::name::$($srv.name)") }
-        }
-    } catch { }
-    return $paths
-}
-
 function Get-AppDescription {
     param([string]$Name)
     if ($KnownApps.ContainsKey($Name)) { return $KnownApps[$Name] }
@@ -848,9 +812,9 @@ Write-Host "  $provCount provisioned candidate(s)" -ForegroundColor Green
 
 # =========================================================================== 2. Win32
 
-$serverPaths = @(Get-ProtectedServerPath -ServersConfigPath $ServersConfigPath)
+$serverPaths = @($ProtectedPath | Where-Object { $_ })
 if ($serverPaths.Count -gt 0) {
-    Write-Host "Vetoing anything $ServersConfigPath depends on ($($serverPaths.Count) path(s))" -ForegroundColor Cyan
+    Write-Host "Vetoing $($serverPaths.Count) caller-protected path(s)" -ForegroundColor Cyan
 }
 
 Write-Host 'Reading Steam manifests for real game sizes...' -ForegroundColor Cyan

@@ -210,7 +210,7 @@ pre{background:#f0f2f5;padding:12px 14px;border-radius:8px;overflow-x:auto;font-
 
     [void]$sb.AppendLine('</div></body></html>')
 
-    Set-Content -LiteralPath $Path -Value $sb.ToString() -Encoding UTF8
+    Set-Content -LiteralPath $Path -Value $sb.ToString() -Encoding UTF8 -WhatIf:$false
     Write-MaintLog "Report written to $Path" 'OK'
     return $Path
 }

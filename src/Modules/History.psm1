@@ -46,13 +46,13 @@ function Add-MaintHistoryRecord {
 function Get-MaintHistory {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    if (-not (Test-Path -LiteralPath $Path)) { return , @() }
     $out = New-Object System.Collections.Generic.List[object]
     foreach ($line in (Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
         if (-not $line -or $line.Trim() -eq '') { continue }
         try { $out.Add(($line | ConvertFrom-Json)) } catch { }   # skip a torn line, keep the rest
     }
-    return $out.ToArray()
+    return , $out.ToArray()
 }
 
 function Get-MaintHistorySegment {
@@ -74,7 +74,7 @@ function Get-MaintHistorySegment {
         One object per segment: Fingerprint, Inferred, From, To, Records.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)]$History)
+    param($History = @())
 
     $segments = New-Object System.Collections.Generic.List[object]
     $current  = $null
@@ -139,13 +139,23 @@ function Get-MaintCurrentSegment {
         This is what every trend, creep calculation and projection should be built from.
         Anything earlier belongs to a different machine and is history in the other
         sense of the word.
+
+    .PARAMETER Path
+        Read the history from disk first. Every caller wants the current segment rather
+        than the raw file, so taking a path here keeps a two-step load out of a dozen
+        step and panel files.
     #>
-    [CmdletBinding()]
-    param([Parameter(Mandatory)]$History)
+    [CmdletBinding(DefaultParameterSetName = 'Records')]
+    param(
+        [Parameter(ParameterSetName = 'Records')]$History = @(),
+        [Parameter(Mandatory, ParameterSetName = 'Path')][string]$Path
+    )
+
+    if ($PSCmdlet.ParameterSetName -eq 'Path') { $History = Get-MaintHistory -Path $Path }
 
     $segments = @(Get-MaintHistorySegment -History $History)
-    if (-not $segments.Count) { return @() }
-    return @($segments[-1].Records)
+    if (-not $segments.Count) { return , @() }
+    return , @($segments[-1].Records)
 }
 
 function Compress-MaintHistory {
