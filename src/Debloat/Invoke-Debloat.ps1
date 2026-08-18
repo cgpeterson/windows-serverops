@@ -331,7 +331,7 @@ foreach ($item in $safe) {
                         $status = 'failed'; $detail = "msiexec exit code $code"
                     }
                 }
-                elseif ($item.SilentCapable -eq 'Yes' -or $Interactive) {
+                elseif ($item.SilentCapable -eq 'Yes' -or $Interactive -or $uninstall -match '--uninstall') {
                     # Split "C:\path\unins.exe" /ARGS into path + arguments.
                     $exe = $uninstall
                     $args = ''
@@ -343,13 +343,29 @@ foreach ($item in $safe) {
                     if (-not (Test-Path -LiteralPath $exe)) {
                         $status = 'failed'; $detail = "uninstaller missing: $exe"; break
                     }
-                    if ($item.SilentCapable -ne 'Yes' -and $args -notmatch '/S|/silent|/quiet|/qn') {
+                    # Chromium-family installers - Edge, Copilot, Chrome and anything
+                    # else built on the same setup - take --force-uninstall to skip
+                    # their confirmation dialog. They do not understand /S, so appending
+                    # it produces an uninstaller that sits waiting on a dialog nobody can
+                    # see until the timeout kills it.
+                    if ($args -match '--uninstall') {
+                        if ($args -notmatch '--force-uninstall') {
+                            $args = ($args + ' --force-uninstall').Trim()
+                        }
+                    }
+                    elseif ($item.SilentCapable -ne 'Yes' -and $args -notmatch '/S|/silent|/quiet|/qn') {
                         $args = ($args + ' /S').Trim()
                     }
                     $code = Invoke-Uninstaller -FilePath $exe -Arguments $args
-                    if ($code -eq 0 -or $code -eq 3010) {
+                    # 3010 is the MSI "done, needs a reboot" code. 19 is the Chromium
+                    # installer's equivalent - UNINSTALL_REQUIRES_REBOOT. Reporting it as
+                    # a failure is worse than cosmetic: Copilot was removed completely,
+                    # registry entry and 3.4 GB install directory and all, and the run
+                    # still said "failed (exit code 19)". A results file that calls a
+                    # successful removal a failure is one nobody can act on.
+                    if ($code -eq 0 -or $code -eq 3010 -or $code -eq 19) {
                         $status = 'removed'
-                        if ($code -eq 3010) { $detail = 'reboot required' }
+                        if ($code -eq 3010 -or $code -eq 19) { $detail = 'reboot required to finish cleanup' }
                     } else {
                         $status = 'failed'; $detail = "exit code $code"
                     }

@@ -156,7 +156,8 @@
     "reportPath": "",
     "_comment_policy": "Balanced = no launch record means keep. Aggressive = no launch record means remove, except dev tooling, games in the play window, hardware control panels, and anything named in alwaysKeep. Aggressive is the point of this feature here: the target is shipped Windows bloat - Copilot, Office stubs, Teams, and the rest of what arrives uninvited. Store apps carry no launch record at all, so under Aggressive they land on the removal side by default and the keep list is what rescues the ones you actually use. Nothing is ever applied unattended either way; this only decides which way the Decision column leans before you read it.",
     "policy": "Aggressive",
-    "unusedAfterDays": 14,
+    "_comment_unusedAfterDays": "How long something must sit unused before its own last-run record counts as evidence of disuse. 60 rather than 14 because games set the floor here: a fortnight untouched is normal for a game you dip in and out of, and proposing one on that basis is how a list stops being trusted. There is deliberately no separate game threshold - one number that is honest for the slowest-cycling thing on the machine beats two that need keeping in step.",
+    "unusedAfterDays": 60,
 
     "_comment_alwaysKeep": "Regex matched against the display name. Beats every heuristic, including the aggressive default. This is the right place for things you use but that leave no launch record Windows can see - most Store apps, anything you open from a file association rather than a Start menu tile.",
     "alwaysKeep": [
@@ -169,7 +170,8 @@
       "Calculator",
       "Notepad",
       "Terminal",
-      "Store"
+      "Store",
+      "Logi Download Assistant"
     ],
 
     "_comment_alwaysRemove": "Regex matched against the display name. Beats every heuristic except the protected list and the plugin veto, so it cannot be used to remove something a running service depends on. Empty by default - add a pattern here only once you have seen it on the list and decided.",
