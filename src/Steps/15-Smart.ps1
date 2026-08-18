@@ -51,7 +51,7 @@
                 available   = $d.Available
                 wear        = $d.Wear
                 temp        = $d.Temperature
-                tempMax     = $d.TemperatureMax
+                ratedMaxTemp= $d.TemperatureMax
                 powerOnHours= $d.PowerOnHours
                 readErrors  = $d.ReadErrors
                 writeErrors = $d.WriteErrors

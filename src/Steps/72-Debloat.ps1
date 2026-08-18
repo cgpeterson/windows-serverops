@@ -21,7 +21,10 @@
 
         if (-not (Get-MaintSetting 'debloat.enabled' $true)) { return }
 
-        $out       = Get-MaintSetting 'debloat.reportPath' (Join-Path (Get-MaintPath Reports) 'debloat-candidates.csv')
+        # An empty setting means "the default location", not "a file called nothing".
+        $out = Get-MaintSetting 'debloat.reportPath' ''
+        if (-not $out) { $out = Get-MaintPath Reports 'debloat-candidates.csv' }
+
         $staleDays = [int](Get-MaintSetting 'debloat.staleAfterDays' 3)
         $age       = Get-MaintFileAge -Path $out
 

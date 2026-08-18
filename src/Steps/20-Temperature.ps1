@@ -5,9 +5,10 @@
     ago at the same workload is dust, a failing fan, or thermal compound past its life -
     and that is the signal worth acting on, so the trend matters more than the instant.
 
-    Max-since-last-run is recorded alongside the sampled instant. A drive that touches
-    75 C during the nightly backup and reads 30 C when the sampler happens to look is
-    invisible otherwise.
+    Where a drive states its own rated ceiling, that is recorded next to the reading. It
+    is the drive naming its danger line, which is worth more than a threshold guessed in
+    a config file - but it is a specification, not a measurement, and is labelled so. It
+    reads 90 C on this machine's NVMe while the drive sits at 31 C.
 #>
 
 @{
@@ -92,7 +93,7 @@
                 Component = $r.name
                 Kind      = $r.kind
                 'Temp C'  = $r.celsius
-                'Max C'   = $(if ($null -ne $r.maxCelsius) { $r.maxCelsius } else { '' })
+                'Rated max' = $(if ($null -ne $r.ratedMaxCelsius) { "$($r.ratedMaxCelsius) C" } else { '' })
                 Status    = $sev.severity
                 Trend     = $creepText
                 Source    = $r.source
@@ -102,7 +103,7 @@
                 name    = $r.name
                 kind    = "$($r.kind)"
                 celsius = [double]$r.celsius
-                maxC    = $r.maxCelsius
+                ratedMaxC = $r.ratedMaxCelsius
                 source  = "$($r.source)"
             })
 
@@ -110,7 +111,7 @@
         }
 
         Add-MaintSection -Title 'Temperatures' -Body $rows.ToArray() `
-            -Note 'Trend compares the last few runs against this machine''s own earlier baseline, and resets at a hardware change rather than averaging across it. Max C is the highest the sensor reports having reached, which catches load spikes the sampled instant misses.'
+            -Note 'Trend compares the last few runs against this machine''s own earlier baseline, and resets at a hardware change rather than averaging across it. Rated max is the ceiling the drive states for itself, not a temperature it has reached.'
 
         # Fan RPM is the other half of the thermal story: falling RPM at an unchanged
         # temperature is a bearing wearing out, and it leads the temperature creep it

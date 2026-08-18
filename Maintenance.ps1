@@ -235,6 +235,30 @@ function Complete-MaintenanceRun {
         }
     }
 
+    # The briefing's input. History keeps one compact row per run for trending; this
+    # keeps the last run in full, so a panel can show the actual findings and their
+    # suggested commands without re-deriving them or parsing the HTML back.
+    if (-not $WhatIfPreference) {
+        try {
+            [pscustomobject]@{
+                timestamp        = (Get-Date).ToString('o')
+                mode             = $RunMode
+                machine          = $env:COMPUTERNAME
+                durationMin      = [math]::Round(((Get-Date) - (Get-MaintStartTime)).TotalMinutes, 1)
+                freedBytes       = $freed
+                reportPath       = $reportPath
+                logPath          = Get-MaintLogPath
+                rebooted         = $Context.WillReboot
+                rebootBlockedBy  = $Context.RebootBlockedBy
+                updatesInstalled = $Context.UpdatesInstalled
+                findings         = $findings
+            } | ConvertTo-Json -Depth 6 |
+                Set-Content -LiteralPath (Get-MaintPath Reports 'last-run.json') -Encoding UTF8
+        } catch {
+            Write-MaintLog "Could not write last-run.json: $($_.Exception.Message)" 'WARN'
+        }
+    }
+
     # A stable filename that always points at the newest report.
     try {
         Copy-Item -LiteralPath $reportPath -Destination (Get-MaintPath Reports 'latest.html') -Force -ErrorAction SilentlyContinue

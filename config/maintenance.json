@@ -151,10 +151,11 @@
   "debloat": {
     "_comment_freshness": "The candidate list used to regenerate only on the fortnightly deep run, so a list up to 14 days old described a machine that had changed underneath it. The evidence is in debloat-candidates.results.csv, which is dominated by 'not found - already gone': entries were removed by hand, or by a Windows update, between the list being built and being applied. It now regenerates on ANY run once it is older than staleAfterDays, and the apply step drops rows whose target has already vanished instead of reporting each one as a failure.",
     "staleAfterDays": 3,
-    "reportOnDeepRun": true,
+    "enabled": true,
+    "_comment_reportPath": "Empty means the default location under reports\\. Set an absolute path only to move the list somewhere else.",
     "reportPath": "",
-    "_comment_policy": "Balanced = no launch record means keep. Aggressive = no launch record means remove, except dev tooling, games in the play window, hardware control panels, and named keeps.",
-    "policy": "Aggressive",
+    "_comment_policy": "Balanced = no launch record means keep. Aggressive = no launch record means remove, except dev tooling, games in the play window, hardware control panels, and named keeps. Balanced is the shipped default deliberately: absence of evidence is not evidence, and Store apps carry no launch record at all, so Aggressive proposed removing Photos, Paint, Snipping Tool and the Xbox app on this machine. Nothing is ever applied unattended either way - this only decides which way the Decision column leans before you read it.",
+    "policy": "Balanced",
     "unusedAfterDays": 14
   }
 }

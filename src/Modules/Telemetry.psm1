@@ -156,22 +156,26 @@ function Get-DriveTemperature {
             try { $rc = $pd | Get-StorageReliabilityCounter -ErrorAction Stop } catch { }
             if ($rc -and $null -ne $rc.Temperature -and $rc.Temperature -gt 0) {
 
-                # The instantaneous reading is only what the drive happened to be doing
-                # at the moment it was sampled. A drive that touches 75 C during the
-                # nightly backup and reads 30 C when the run reaches it is invisible
-                # without the high-water mark.
-                $max = $null
+                # TemperatureMax is the drive's RATED ceiling, not a high-water mark of
+                # what it has actually reached. This machine's NVMe reports 90 while
+                # sitting at 31 after weeks of uptime - it is the manufacturer's limit.
+                #
+                # Worth carrying even so, and arguably worth more: it is the drive
+                # telling us where its own danger line is, which beats a threshold
+                # guessed in a config file. Named for what it is, because presenting a
+                # spec sheet number as an observed peak would read as an emergency.
+                $rated = $null
                 if ($null -ne $rc.TemperatureMax -and $rc.TemperatureMax -gt 0) {
-                    $max = [math]::Round([double]$rc.TemperatureMax, 1)
+                    $rated = [math]::Round([double]$rc.TemperatureMax, 1)
                 }
 
                 $out.Add([pscustomobject]@{
-                    name       = $pd.FriendlyName
-                    kind       = (Get-DriveKind -PhysicalDisk $pd)
-                    celsius    = [math]::Round([double]$rc.Temperature, 1)
-                    maxCelsius = $max
-                    source     = 'storage'
-                    isSummary  = $true
+                    name            = $pd.FriendlyName
+                    kind            = (Get-DriveKind -PhysicalDisk $pd)
+                    celsius         = [math]::Round([double]$rc.Temperature, 1)
+                    ratedMaxCelsius = $rated
+                    source          = 'storage'
+                    isSummary       = $true
                 })
             }
         }

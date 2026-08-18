@@ -17,6 +17,21 @@
 # No Set-StrictMode: history records are read back from JSON and probed for optional
 # keys that older records will not have.
 
+# ---------------------------------------------------------------------------- returns
+#
+# The readers here return arrays PLAINLY, and every caller wraps the result in @().
+# Do not "fix" one of them to `return , $array`.
+#
+# Both idioms are individually correct and they do not compose. `return , $x` emits a
+# one-element wrapper so that a single item cannot unroll to a bare object; an @() at the
+# call site then wraps that wrapper, and the caller receives one element which is the
+# entire array. That is not theoretical - it is what made the briefing see one history
+# record out of eighteen, and the result read as "this machine has no history worth
+# trending" rather than as a failure.
+#
+# Findings.psm1 uses the comma form deliberately, because its callers read .Count off the
+# result without wrapping. The convention is per-module, and each states its own.
+
 function Add-MaintHistoryRecord {
     <#
     .SYNOPSIS
@@ -46,13 +61,13 @@ function Add-MaintHistoryRecord {
 function Get-MaintHistory {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return , @() }
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
     $out = New-Object System.Collections.Generic.List[object]
     foreach ($line in (Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
         if (-not $line -or $line.Trim() -eq '') { continue }
         try { $out.Add(($line | ConvertFrom-Json)) } catch { }   # skip a torn line, keep the rest
     }
-    return , $out.ToArray()
+    return $out.ToArray()
 }
 
 function Get-MaintHistorySegment {
@@ -66,9 +81,20 @@ function Get-MaintHistorySegment {
         how a temperature mean blends a spinning disk with the NVMe that replaced it.
 
         Records written before fingerprinting existed carry no machineFingerprint. Those
-        are inferred instead, from the set of drive letters the record observed - which
-        is exactly the signal that changed in this project's own history. Inference is
-        marked so the briefing can say the boundary is deduced rather than recorded.
+        fall back to the set of volumes the record observed - which is exactly the signal
+        that changed in this project's own history. Inference is marked, so the briefing
+        can say a boundary was deduced rather than recorded.
+
+        Two records belong together when EITHER identifier agrees:
+
+            both carry a fingerprint  ->  the fingerprints must match
+            either one does not       ->  the volume sets must match
+
+        The second rule is what stops the arrival of fingerprinting from looking like a
+        hardware change. Comparing on fingerprint alone put the day fingerprints were
+        introduced in its own segment and orphaned the sixteen runs before it, on
+        identical hardware - manufacturing precisely the false boundary this function
+        exists to prevent, and hiding the real trend behind it.
 
     .OUTPUTS
         One object per segment: Fingerprint, Inferred, From, To, Records.
@@ -80,30 +106,62 @@ function Get-MaintHistorySegment {
     $current  = $null
 
     foreach ($r in @($History)) {
-        $fp       = $null
-        $inferred = $false
+        $fp  = $null
+        $vol = $null
 
         if ($r.PSObject.Properties['machineFingerprint'] -and $r.machineFingerprint) {
             $fp = [string]$r.machineFingerprint
-        } elseif ($r.PSObject.Properties['diskFree'] -and $r.diskFree) {
-            # Pre-fingerprint record: the observed volume set stands in for identity.
-            $fp = 'inferred:' + ((@($r.diskFree.PSObject.Properties.Name) | Sort-Object) -join ',')
-            $inferred = $true
-        } else {
-            $fp = 'unknown'
-            $inferred = $true
+        }
+        if ($r.PSObject.Properties['diskFree'] -and $r.diskFree) {
+            # Normalised to drive letters. diskFree used to be keyed by letter and is now
+            # keyed by volume id, which is the right identity to trend against but makes
+            # old and new records incomparable as raw keys - so the newer form is read
+            # back down to the letter it carries. Without this the switch to volume ids
+            # reads as a disk replacement, which is the same false boundary the switch to
+            # fingerprints caused.
+            $vol = (@($r.diskFree.PSObject.Properties | ForEach-Object {
+                if ($_.Value -and $_.Value.PSObject.Properties['letter'] -and $_.Value.letter) {
+                    [string]$_.Value.letter
+                } else {
+                    [string]$_.Name
+                }
+            }) | Sort-Object) -join ','
         }
 
-        if (-not $current -or $current.Fingerprint -ne $fp) {
+        $sameMachine = $false
+        if ($current) {
+            if ($fp -and $current.Fingerprint) {
+                $sameMachine = ($fp -eq $current.Fingerprint)
+            } elseif ($null -ne $vol -and $null -ne $current.VolumeKey) {
+                $sameMachine = ($vol -eq $current.VolumeKey)
+            } else {
+                # Nothing to compare on. Assume continuity rather than inventing a
+                # boundary: a spurious split silently discards real trend data, while a
+                # missed one at worst averages two runs it should not have.
+                $sameMachine = $true
+            }
+        }
+
+        if (-not $sameMachine) {
             if ($current) { $segments.Add((Close-Segment $current)) }
             $current = [pscustomobject]@{
                 Fingerprint = $fp
-                Inferred    = $inferred
+                VolumeKey   = $vol
+                Inferred    = (-not $fp)
                 From        = $r.timestamp
                 To          = $r.timestamp
                 Records     = New-Object System.Collections.Generic.List[object]
             }
+        } else {
+            # A segment that began before fingerprinting adopts the first real
+            # fingerprint it meets, so it stops being reported as merely deduced.
+            if ($fp -and -not $current.Fingerprint) {
+                $current.Fingerprint = $fp
+                $current.Inferred    = $false
+            }
+            if ($null -ne $vol -and $null -eq $current.VolumeKey) { $current.VolumeKey = $vol }
         }
+
         $current.To = $r.timestamp
         $current.Records.Add($r)
     }
@@ -154,8 +212,8 @@ function Get-MaintCurrentSegment {
     if ($PSCmdlet.ParameterSetName -eq 'Path') { $History = Get-MaintHistory -Path $Path }
 
     $segments = @(Get-MaintHistorySegment -History $History)
-    if (-not $segments.Count) { return , @() }
-    return , @($segments[-1].Records)
+    if (-not $segments.Count) { return @() }
+    return @($segments[-1].Records)
 }
 
 function Compress-MaintHistory {
