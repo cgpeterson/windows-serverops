@@ -71,6 +71,44 @@
             $tiles.Add(@{ Label = 'Uptime'; Value = ('{0:N0}d {1:N0}h' -f $uptime.TotalDays, $uptime.Hours) })
         }
 
+        # Machine identity and memory pressure. Carried over from Palworld-Diagnose.ps1,
+        # which wrote a read-only text report to the Desktop on demand; the same facts
+        # belong in the report that gets produced every night without being asked.
+        try {
+            $os  = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+            $cs  = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+            $cpu = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
+
+            $totalRam = [double]$cs.TotalPhysicalMemory
+            $freeRam  = [double]$os.FreePhysicalMemory * 1KB
+            $usedPct  = if ($totalRam -gt 0) { 100 * ($totalRam - $freeRam) / $totalRam } else { 0 }
+
+            $tiles.Add(@{
+                Label    = 'Memory in use'
+                Value    = ('{0:N0}%' -f $usedPct)
+                Note     = ('{0} of {1}' -f (Format-MaintSize ($totalRam - $freeRam)), (Format-MaintSize $totalRam))
+                Severity = $(if ($usedPct -ge 90) { 'warning' } else { 'good' })
+            })
+
+            # Commit charge is the number that actually predicts stalling. Free RAM on
+            # Windows is mostly cache and looks alarming when nothing is wrong; commit
+            # exceeding physical memory means the machine is leaning on the pagefile.
+            $commitTotal = [double]$os.TotalVirtualMemorySize * 1KB
+            $commitUsed  = $commitTotal - ([double]$os.FreeVirtualMemory * 1KB)
+            $tiles.Add(@{
+                Label    = 'Commit charge'
+                Value    = (Format-MaintSize $commitUsed)
+                Note     = ('of {0} limit' -f (Format-MaintSize $commitTotal))
+                Severity = $(if ($commitUsed -gt $totalRam) { 'warning' } else { 'good' })
+            })
+
+            $tiles.Add(@{
+                Label = 'Machine'
+                Value = $cpu.Name.Trim()
+                Note  = ('{0} cores / {1} threads - {2} build {3}' -f $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors, $os.Caption, $os.BuildNumber)
+            })
+        } catch { }
+
         $tiles.Add(@{ Label = 'Space reclaimed'; Value = (Format-MaintSize $last.freedBytes) })
 
         if ($last.updatesInstalled -gt 0) {

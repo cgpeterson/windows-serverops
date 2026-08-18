@@ -199,6 +199,45 @@ function Invoke-MaintPluginHook {
     return $results.ToArray()
 }
 
+function ConvertFrom-HookOutput {
+    <#
+    .SYNOPSIS
+        Parses a hook's stdout as JSON, tolerating incidental output around it.
+
+    .DESCRIPTION
+        The contract says stdout carries JSON and nothing else. Hooks break that contract
+        routinely and by accident: Write-Host lands on stdout once a process is a child
+        with a redirected pipe, so one stray log line - or a PowerShell warning banner, or
+        a module's own chatter - makes the whole response unparseable.
+
+        That is not a hypothetical tidy-up. A stop hook that had done its job perfectly
+        reported "hook output was not valid JSON: Invalid JSON primitive: 2026-08-18",
+        because its first line was a timestamped log entry. The hook worked; only the
+        reporting failed, and the failure looked like the hook's fault.
+
+        So: try the whole output first, since a well-behaved hook parses immediately.
+        Failing that, walk back from the last line looking for the first line that parses
+        on its own - the result is conventionally printed last. Only if nothing parses is
+        it an error, and the message then quotes what actually arrived rather than a
+        parser complaint about character 3.
+    #>
+    [CmdletBinding()]
+    param([string]$Text)
+
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+
+    try { return ($Text | ConvertFrom-Json -ErrorAction Stop) } catch { }
+
+    $lines = @($Text -split "`r?`n" | Where-Object { $_.Trim() })
+    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+        try { return ($lines[$i] | ConvertFrom-Json -ErrorAction Stop) } catch { }
+    }
+
+    $sample = ($Text.Trim() -split "`r?`n")[0]
+    if ($sample.Length -gt 120) { $sample = $sample.Substring(0, 120) + '...' }
+    throw "hook produced no parseable JSON. First line was: $sample"
+}
+
 function Invoke-HookProcess {
     <#
     .SYNOPSIS
@@ -235,7 +274,17 @@ function Invoke-HookProcess {
     $quoted.Add('-ExecutionPolicy Bypass')
     $quoted.Add('-File "{0}"' -f $ScriptPath)
     foreach ($k in $Arguments.Keys) {
-        $quoted.Add('-{0} "{1}"' -f $k, $Arguments[$k])
+        # The extra parentheses are load-bearing. Inside a method call PowerShell parses
+        # the argument list in expression mode, so the comma in `-f $k, $value` reads as
+        # an argument separator for .Add() rather than as part of the format operand
+        # list. The format string then receives exactly one value and {1} throws "Index
+        # (zero based) must be greater than or equal to zero and less than the size of
+        # the argument list".
+        #
+        # This only ever broke the two hooks that take arguments - beforeMaintenance and
+        # afterMaintenance - so every read-only hook passed while the stop/start pair
+        # failed, which read as a fault in the plugin rather than in this line.
+        $quoted.Add(('-{0} "{1}"' -f $k, $Arguments[$k]))
     }
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -273,11 +322,7 @@ function Invoke-HookProcess {
 
         if ([string]::IsNullOrWhiteSpace($out)) { return $null }
 
-        try {
-            return ($out | ConvertFrom-Json -ErrorAction Stop)
-        } catch {
-            throw "hook output was not valid JSON: $($_.Exception.Message)"
-        }
+        return (ConvertFrom-HookOutput -Text $out)
     } finally {
         try { $proc.Dispose() } catch { }
     }
