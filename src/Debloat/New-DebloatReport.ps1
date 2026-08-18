@@ -445,6 +445,24 @@ $AggressiveRemovePatterns = @(
     'Microsoft\.XboxGamingOverlay', 'Microsoft\.XboxGameOverlay'
     'Microsoft\.XboxSpeechToTextOverlay', 'Microsoft\.Xbox\.TCUI', 'Microsoft\.XboxApp'
     'Microsoft\.GamingApp'
+
+    # Office and Teams stubs. Windows ships these preinstalled or reinstalls them at
+    # feature updates whether or not a licence exists, and the stub is an advert with a
+    # progress bar. A real, licensed Office install has a different display name
+    # ("Microsoft 365 Apps for enterprise", "Microsoft Office Professional...") and is
+    # deliberately NOT matched here.
+    'Microsoft\.MicrosoftOfficeHub', 'Microsoft\.Office\.Desktop'
+    'MicrosoftTeams', 'MSTeams', 'Microsoft\.Teams'
+    'Microsoft\.SkypeApp', 'Microsoft\.YourPhone', 'Microsoft\.Windows\.DevHome'
+
+    # Consumer-experience apps that arrive uninvited and reappear after feature updates.
+    'Microsoft\.BingNews', 'Microsoft\.BingWeather', 'Microsoft\.BingFinance'
+    'Microsoft\.BingSports', 'Microsoft\.WindowsMaps', 'Microsoft\.WindowsFeedbackHub'
+    'Microsoft\.GetHelp', 'Microsoft\.Getstarted', 'Microsoft\.MicrosoftSolitaireCollection'
+    'Microsoft\.People', 'Microsoft\.Todos', 'Microsoft\.PowerAutomateDesktop'
+    'Microsoft\.MixedReality\.Portal', 'Microsoft\.3DBuilder', 'Microsoft\.Print3D'
+    'Microsoft\.OutlookForWindows', 'Clipchamp', 'LinkedIn'
+    'Microsoft\.WindowsMeetNow', 'Microsoft\.Wallet'
 )
 
 # Some of the above are not slop, they are defaults you will miss the first time you reach
@@ -1034,15 +1052,30 @@ if ($Policy -eq 'Aggressive') {
         # 2. Things you named as unwanted go, however recently they ran.
         $slopHit = Get-PatternMatch $n $AggressiveRemovePatterns
         if ($slopHit) {
+            # Anything with a known removal consequence is held back, however aggressive
+            # the policy. $RemovalConsequence is precisely the set this tool already knows
+            # you would notice losing: the Xbox app that Game Pass titles launch through,
+            # the default image viewer, the thing Win+Shift+S hands a screenshot to.
+            #
+            # The rule being enforced is that everything reaching this list is safe to
+            # apply - the machine still boots, still runs games, still opens a browser.
+            # A list you must audit for landmines first is a list nobody applies, which
+            # defeats the point of making real bloat easy to remove.
+            #
+            # Naming one in -AlwaysRemove still removes it; that check runs above this
+            # block, so the deliberate path is always open.
+            if ($RemovalConsequence.ContainsKey($n)) {
+                $r.Category = 'Kept - you would notice'
+                $r.Reason   = 'The aggressive policy would remove this, but you would notice: ' +
+                              $RemovalConsequence[$n] +
+                              ' Held back so everything on this list is safe to apply. Add it to debloat.alwaysRemove if you want it gone.'
+                continue
+            }
+
             $r.Decision = 'REMOVE'
             $forced++
-            if ($RemovalConsequence.ContainsKey($n)) {
-                $r.Category = 'Aggressive - check consequence'
-                $r.Reason   = 'YOU WILL NOTICE THIS ONE: ' + $RemovalConsequence[$n]
-            } else {
-                $r.Category = 'Aggressive - unwanted'
-                $r.Reason   = "On the always-remove list (rule: $slopHit). Reinstallable from the Store or the vendor if you change your mind."
-            }
+            $r.Category = 'Aggressive - unwanted'
+            $r.Reason   = "On the always-remove list (rule: $slopHit). Reinstallable from the Store or the vendor if you change your mind."
             continue
         }
 
@@ -1093,15 +1126,28 @@ if ($Policy -eq 'Aggressive') {
             continue
         }
 
+        # No launch record is not evidence of disuse, under any policy.
+        #
+        # Prefetch and UserAssist only see what was started the way they watch for.
+        # Store apps carry no record at all; nor does anything opened by file
+        # association, launched by another program, or run as a service. Treating that
+        # silence as proof put Pandoc, a virtual tabletop and a vendor updater on the
+        # removal list beside genuine bloat - all of them working software, none of them
+        # with anything to declare.
+        #
+        # Removal now needs positive evidence: a real last-run date older than the
+        # window, or a name on the curated bloat list. Everything else is kept and says
+        # why, which is what keeps this list safe to apply without auditing it first.
+        if (-not $hasDays) {
+            $r.Category = 'Kept - no usage record either way'
+            $r.Reason   = 'Nothing launched this in a way Prefetch or UserAssist records, but that is silence rather than evidence - Store apps, file associations and background services all look identical here. Kept. If you know you do not want it, name it in debloat.alwaysRemove.'
+            continue
+        }
+
         $r.Decision = 'REMOVE'
         $flipped++
-        if (-not $hasDays) {
-            $r.Category = 'Aggressive - no evidence of use'
-            $r.Reason   = 'No launch record in Prefetch or UserAssist, and nothing on the keep lists claims it. Under the aggressive policy that is enough to remove it. Store apps never carry a launch record, so they all land here.'
-        } else {
-            $r.Category = 'Aggressive - unused'
-            $r.Reason   = "Not launched in $days days and not on any keep list."
-        }
+        $r.Category = 'Aggressive - unused'
+        $r.Reason   = "Not launched in $days days, on the evidence of its own last-run record, and not on any keep list."
     }
     Write-Host "Aggressive policy: $flipped row(s) flipped to REMOVE, $forced forced by name" -ForegroundColor Yellow
 }

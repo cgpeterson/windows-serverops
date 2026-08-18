@@ -154,8 +154,25 @@
     "enabled": true,
     "_comment_reportPath": "Empty means the default location under the reports folder. Set an absolute path only to move the list somewhere else.",
     "reportPath": "",
-    "_comment_policy": "Balanced = no launch record means keep. Aggressive = no launch record means remove, except dev tooling, games in the play window, hardware control panels, and named keeps. Balanced is the shipped default deliberately: absence of evidence is not evidence, and Store apps carry no launch record at all, so Aggressive proposed removing Photos, Paint, Snipping Tool and the Xbox app on this machine. Nothing is ever applied unattended either way - this only decides which way the Decision column leans before you read it.",
-    "policy": "Balanced",
-    "unusedAfterDays": 14
+    "_comment_policy": "Balanced = no launch record means keep. Aggressive = no launch record means remove, except dev tooling, games in the play window, hardware control panels, and anything named in alwaysKeep. Aggressive is the point of this feature here: the target is shipped Windows bloat - Copilot, Office stubs, Teams, and the rest of what arrives uninvited. Store apps carry no launch record at all, so under Aggressive they land on the removal side by default and the keep list is what rescues the ones you actually use. Nothing is ever applied unattended either way; this only decides which way the Decision column leans before you read it.",
+    "policy": "Aggressive",
+    "unusedAfterDays": 14,
+
+    "_comment_alwaysKeep": "Regex matched against the display name. Beats every heuristic, including the aggressive default. This is the right place for things you use but that leave no launch record Windows can see - most Store apps, anything you open from a file association rather than a Start menu tile.",
+    "alwaysKeep": [
+      "Photos",
+      "Paint",
+      "Snipping Tool",
+      "Screen Sketch",
+      "Xbox",
+      "Game Bar",
+      "Calculator",
+      "Notepad",
+      "Terminal",
+      "Store"
+    ],
+
+    "_comment_alwaysRemove": "Regex matched against the display name. Beats every heuristic except the protected list and the plugin veto, so it cannot be used to remove something a running service depends on. Empty by default - add a pattern here only once you have seen it on the list and decided.",
+    "alwaysRemove": []
   }
 }

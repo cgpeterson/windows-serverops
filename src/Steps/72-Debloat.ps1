@@ -55,8 +55,15 @@
 
         if (-not (Test-MaintChangeAllowed $ctx "regenerate the debloat candidate list ($policy)")) { return }
 
+        # Under Aggressive these are what rescue software you genuinely use but that
+        # leaves no launch record Windows can see - most Store apps, and anything opened
+        # by file association rather than from a Start menu tile.
+        $alwaysKeep   = @(Get-MaintSetting 'debloat.alwaysKeep'   @())
+        $alwaysRemove = @(Get-MaintSetting 'debloat.alwaysRemove' @())
+
         New-MaintDebloatReport -OutputPath $out -Policy $policy `
-            -UnusedAfterDays $days -ProtectedPath $protected -Quiet
+            -UnusedAfterDays $days -ProtectedPath $protected `
+            -AlwaysKeep $alwaysKeep -AlwaysRemove $alwaysRemove -Quiet
 
         $reason = if ($null -eq $age) { 'no list existed' } else { '{0:N1} days old' -f $age }
         Write-MaintLog "  debloat candidates written to $out ($reason, policy $policy, $days-day window)" 'OK'

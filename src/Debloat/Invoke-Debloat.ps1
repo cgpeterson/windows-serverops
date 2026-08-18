@@ -57,8 +57,9 @@ param(
 # `powershell.exe -File`, which made these blow up at binding time (and silently
 # killed the scheduled tasks). Doing it in the body behaves the same under -File,
 # -Command and dot-sourcing.
-if ([string]::IsNullOrEmpty($ReportPath)) { $ReportPath = (Join-Path $PSScriptRoot 'reports\debloat-candidates.csv') }
-if ([string]::IsNullOrEmpty($LogPath)) { $LogPath = (Join-Path $PSScriptRoot 'logs\debloat.log') }
+$ProjectRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+if ([string]::IsNullOrEmpty($ReportPath)) { $ReportPath = (Join-Path $ProjectRoot 'reports\debloat-candidates.csv') }
+if ([string]::IsNullOrEmpty($LogPath))    { $LogPath    = (Join-Path $ProjectRoot 'logs\debloat.log') }
 
 
 $ErrorActionPreference = 'Continue'

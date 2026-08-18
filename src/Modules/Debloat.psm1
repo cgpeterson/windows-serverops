@@ -41,6 +41,14 @@ function New-MaintDebloatReport {
         [ValidateSet('Balanced', 'Aggressive')][string]$Policy = 'Balanced',
         [int]$UnusedAfterDays = 14,
         [string[]]$ProtectedPath = @(),
+
+        # Regex patterns matched against the display name. AlwaysKeep beats every
+        # heuristic; AlwaysRemove beats every heuristic except the protected list and the
+        # plugin veto, so neither can talk the tool into removing something a running
+        # service depends on.
+        [string[]]$AlwaysKeep = @(),
+        [string[]]$AlwaysRemove = @(),
+
         [switch]$Quiet
     )
 
@@ -55,7 +63,8 @@ function New-MaintDebloatReport {
     }
 
     & $generator -OutputPath $OutputPath -Policy $Policy `
-        -UnusedAfterDays $UnusedAfterDays -ProtectedPath $ProtectedPath -Quiet:$Quiet
+        -UnusedAfterDays $UnusedAfterDays -ProtectedPath $ProtectedPath `
+        -AlwaysKeep $AlwaysKeep -AlwaysRemove $AlwaysRemove -Quiet:$Quiet
 }
 
 Export-ModuleMember -Function New-MaintDebloatReport
