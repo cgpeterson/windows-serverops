@@ -46,12 +46,13 @@ function New-MaintContext {
         BackupSets     = New-Object System.Collections.Generic.List[object]
         ProtectedPaths = New-Object System.Collections.Generic.List[string]
 
-        UpdatesInstalled = 0
-        WheaCorrected    = 0
-        WheaFatal        = 0
-        StorageErrors    = 0
-        WillReboot       = $false
-        RebootBlockedBy  = $null
+        UpdatesInstalled  = 0
+        WheaCorrected     = 0
+        WheaFatal         = 0
+        StorageErrors     = 0
+        RestorePointTaken = $false
+        WillReboot        = $false
+        RebootBlockedBy   = $null
     }
 }
 

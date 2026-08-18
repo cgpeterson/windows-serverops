@@ -146,7 +146,7 @@ function Invoke-MaintPluginHook {
 
     .PARAMETER Name
         beforeMaintenance | afterMaintenance | blocksReboot | protectedPaths |
-        backupSets | briefingPanel
+        cleanupPaths | backupSets | briefingPanel
 
     .OUTPUTS
         One object per plugin that implements the hook, each carrying the plugin name

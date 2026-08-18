@@ -270,5 +270,41 @@ function Invoke-MaintLongOperation {
     return $out
 }
 
+function Test-MaintChangeAllowed {
+    <#
+    .SYNOPSIS
+        Whether a step may actually change something, logging the intent under -WhatIf.
+
+    .DESCRIPTION
+        Steps cannot use $PSCmdlet.ShouldProcess: their bodies are scriptblocks invoked
+        by the runner, so there is no cmdlet of their own to ask. This is the one
+        replacement, deliberately a single predicate rather than a $ctx.WhatIf test
+        written out at each of the thirty-odd call sites - because the value of -WhatIf
+        is entirely in it being honoured *everywhere*, and a check that is easy to write
+        correctly is a check that gets written.
+
+        Phrase the action as the verb it would perform: "update Defender signatures",
+        "delete 412 MB of temporary files". Under -WhatIf that string is the whole
+        report, so it should read as a sentence a human can judge.
+
+    .EXAMPLE
+        if (Test-MaintChangeAllowed $ctx 'update Defender signatures') {
+            Update-MpSignature
+        }
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory, Position = 0)][hashtable]$Context,
+        [Parameter(Mandatory, Position = 1)][string]$Action
+    )
+
+    if ($Context.WhatIf) {
+        Write-MaintLog "  [WhatIf] would $Action"
+        return $false
+    }
+    return $true
+}
+
 Export-ModuleMember -Function Get-MaintStep, Set-MaintStepFilter, Test-MaintStepEnabled,
-                              Test-MaintStepKey, Invoke-MaintStep, Invoke-MaintLongOperation
+                              Test-MaintStepKey, Invoke-MaintStep, Invoke-MaintLongOperation,
+                              Test-MaintChangeAllowed
