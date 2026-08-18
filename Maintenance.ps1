@@ -81,6 +81,29 @@ Set-StrictMode -Version Latest
 if (-not $Root) { $Root = $PSScriptRoot }
 if (-not $Root) { $Root = (Get-Location).Path }
 
+function Split-KeyList {
+    <#
+    .SYNOPSIS
+        Normalises -Only / -Skip into individual keys.
+
+    .DESCRIPTION
+        Under `powershell.exe -File` every argument arrives as a plain string, so
+        `-Only disk,smart` binds a one-element array holding the literal "disk,smart"
+        rather than two keys. Called from the console it binds as two. Both spellings
+        have to mean the same thing, because -File is how the scheduled tasks run.
+
+        Left alone this fails in the worst available way: the key list is validated, the
+        single joined key matches nothing, and the run aborts saying "disk,smart" is
+        unknown - which reads like a typo in something you just typed correctly.
+    #>
+    param([string[]]$Value)
+    if (-not $Value) { return $null }
+    return @($Value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+$Only = Split-KeyList $Only
+$Skip = Split-KeyList $Skip
+
 # ------------------------------------------------------------------ load the modules
 
 # Order matters only in that Paths must come first; everything else resolves its
