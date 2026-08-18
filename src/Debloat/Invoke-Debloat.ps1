@@ -239,7 +239,7 @@ if (-not $NoRestorePoint -and -not $WhatIfPreference) {
         New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' `
             -Name 'SystemRestorePointCreationFrequency' -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
         Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction SilentlyContinue
-        Checkpoint-Computer -Description "Before ServerOps debloat" -RestorePointType 'APPLICATION_UNINSTALL' -ErrorAction Stop
+        Checkpoint-Computer -Description "Before automated-maintenance debloat" -RestorePointType 'APPLICATION_UNINSTALL' -ErrorAction Stop
         Write-Log 'Restore point created.' 'OK'
     } catch {
         Write-Log "Could not create a restore point: $($_.Exception.Message)" 'WARN'

@@ -503,7 +503,22 @@ function Get-SteamLibraryPaths {
         } catch { }
     }
     if (-not $steamRoot) {
-        foreach ($guess in "${env:ProgramFiles(x86)}\Steam", "$env:ProgramFiles\Steam", 'C:\Steam') {
+        # Program Files first, then a Steam folder at the root of any fixed volume.
+        # Enumerated rather than listed: the previous version guessed 'C:\Steam' and
+        # 'D:\Steam' literally, which found nothing once this machine was rebuilt onto a
+        # single drive - and a Steam library it cannot see is a library whose games it
+        # will cheerfully propose for removal.
+        $guesses = New-Object System.Collections.Generic.List[string]
+        if (${env:ProgramFiles(x86)}) { $guesses.Add((Join-Path ${env:ProgramFiles(x86)} 'Steam')) }
+        if ($env:ProgramFiles)        { $guesses.Add((Join-Path $env:ProgramFiles 'Steam')) }
+        try {
+            foreach ($v in (Get-Volume -ErrorAction Stop |
+                            Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' })) {
+                $guesses.Add((Join-Path ("$($v.DriveLetter):\") 'Steam'))
+            }
+        } catch { }
+
+        foreach ($guess in $guesses) {
             if ($guess -and (Test-Path -LiteralPath $guess)) { $steamRoot = $guess; break }
         }
     }

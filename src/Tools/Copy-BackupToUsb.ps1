@@ -44,7 +44,8 @@ param(
 # `powershell.exe -File`, which made these blow up at binding time (and silently
 # killed the scheduled tasks). Doing it in the body behaves the same under -File,
 # -Command and dot-sourcing.
-if ([string]::IsNullOrEmpty($ConfigPath)) { $ConfigPath = (Join-Path $PSScriptRoot 'config\maintenance.json') }
+$ProjectRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+if ([string]::IsNullOrEmpty($ConfigPath)) { $ConfigPath = (Join-Path $ProjectRoot 'config\maintenance.json') }
 
 
 $ErrorActionPreference = 'Continue'
@@ -57,7 +58,7 @@ function Size { param([double]$b)
     return ('{0:N0} KB' -f ($b / 1KB))
 }
 
-$host.UI.RawUI.WindowTitle = 'ServerOps - backup to USB'
+$host.UI.RawUI.WindowTitle = 'Automated Maintenance - backup to USB'
 Say ''
 Say '  Move fortnightly backups to a removable drive' 'Cyan'
 Say '  ---------------------------------------------' 'Cyan'
@@ -65,7 +66,7 @@ Say ''
 
 # ---------------------------------------------------------------- where the backups are
 
-$backupDir = Join-Path $PSScriptRoot 'backups'
+$backupDir = Join-Path $ProjectRoot 'backups'
 try {
     $cfg = Get-Content -LiteralPath $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
     if ($cfg.paths -and $cfg.paths.backups) { $backupDir = $cfg.paths.backups }
