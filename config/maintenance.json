@@ -1,5 +1,5 @@
 {
-  "_comment": "ServerOps maintenance settings. Paths here are the ONLY place that needs editing after the NVMe swap.",
+  "_comment": "Tracked defaults for automated maintenance. Do not edit this to configure one machine - put overrides in profile/maintenance.local.json, which is gitignored and merged over the top of this file key by key.",
 
   "_paths_comment": "Leave these empty and everything lives beside the scripts, so the whole folder can be copied or moved to a new drive and still work. Set an absolute path only to put something somewhere specific - putting backups on a DIFFERENT physical drive from the servers is the one worth doing.",
 
@@ -18,7 +18,7 @@
   },
 
   "reboot": {
-    "_comment": "Nightly reboot. Skipped when a server has players online, unless force is true.",
+    "_comment": "Nightly reboot. Plugins are asked first and any one of them can veto it - that is how a machine with players connected postpones a restart without this file knowing what a player is. skipIfPlayersOnline is kept only so an older profile override does not break; the plugin hook supersedes it.",
     "enabled": true,
     "skipIfPlayersOnline": true,
     "force": false,
@@ -48,13 +48,13 @@
   },
 
   "backups": {
-    "_comment": "keepDaily 1 means each night's backup replaces the previous one. deepSnapshots are taken on the fortnightly run and NOT overwritten daily - they are the fallback if a save is quietly corrupted and the daily backup has already captured the damage.",
+    "_comment": "keepDaily 1 means each night's backup replaces the previous one. Deep snapshots are taken on the fortnightly run and are NOT overwritten daily - they are the fallback when data is quietly corrupted and the daily backup has already faithfully captured the damage. Backup sets come from this file and from plugins; the profile folder backs itself up by default, because it is what makes rebuilding this machine cheap.",
     "keepDaily": 1,
     "keepDeepSnapshots": 2
   },
 
   "briefing": {
-    "_comment": "The morning summary, regenerated after servers come back up post-reboot. openAtLogon pops it in the default browser the first time you log in each day.",
+    "_comment": "The morning summary. Rendered at logon from the last completed run, so it reflects whatever the machine did overnight. Panels are discovered from src/Panels; plugins contribute their own.",
     "enabled": true,
     "openAtLogon": true,
     "trendPoints": 30
@@ -75,12 +75,25 @@
     "creepRecentRuns": 7,
     "creepBaselineRuns": 21,
     "creepMinimumRuns": 14,
+    "_thresholds_comment": "Per component kind, because 70 C is unremarkable on a GPU and alarming on a spinning disk. NVMe is its OWN kind, not a Drive with a special case applied afterwards: it runs far hotter by design and does not throttle until around 80 C. That separation is load-bearing. NVMe used to be detected by a regex over the model name, which produced a reading still labelled 'Drive' - so this Drive band silently cancelled the NVMe band on every run, and a 70 C NVMe under load reported Critical while doing nothing unusual. The kind now comes from the storage bus type, so the two bands cannot overwrite one another.",
     "thresholds": {
       "CPU":   { "warn": 80, "crit": 92 },
       "GPU":   { "warn": 80, "crit": 88 },
       "Board": { "warn": 60, "crit": 70 },
-      "Drive": { "warn": 50, "crit": 60 }
+      "Drive": { "warn": 50, "crit": 60 },
+      "NVMe":  { "warn": 70, "crit": 80 }
     }
+  },
+
+  "endurance": {
+    "_comment": "On a DRAM-less consumer NVMe doing 24/7 work, write endurance is the likely limiting factor on lifespan - ahead of temperature, ahead of mechanical failure. Wear is trended across runs and extrapolated to a projected exhaustion date. projectionMinimumDays refuses to guess until the wear figure has actually moved and enough time has passed to measure the rate; on a healthy drive that can take months, and saying 'not enough data yet' for a year is more honest than inventing a date from two identical readings. Storage timeout and reset events are counted separately from the general event log because they are the leading indicator of a drive failing - they show up months before anything else looks wrong.",
+    "enabled": true,
+    "projectionMinimumDays": 30,
+    "wearWarnPercent": 80,
+    "wearCriticalPercent": 90,
+    "checkStorageErrors": true,
+    "checkUnexpectedShutdowns": true,
+    "unexpectedShutdownWarnCount": 3
   },
 
   "memoryDiagnostic": {
@@ -90,7 +103,7 @@
   },
 
   "usbBackup": {
-    "_comment": "Puts a button in the deep-run report and the morning briefing that moves the fortnightly snapshot archives to a removable drive, verifying each by SHA-256 before deleting the local copy. Requires the serverops-backup protocol handler, registered by Install-MaintenanceTasks.ps1.",
+    "_comment": "Puts a button in the deep-run report and the morning briefing that moves the fortnightly snapshot archives to a removable drive, verifying each by SHA-256 before deleting the local copy. Uses the automaint: protocol handler registered by install/Install.ps1.",
     "showButtonOnDeepRun": true
   },
 
@@ -136,10 +149,13 @@
   },
 
   "debloat": {
-    "reportOnDeepRun": true,
+    "_comment_freshness": "The candidate list used to regenerate only on the fortnightly deep run, so a list up to 14 days old described a machine that had changed underneath it. The evidence is in debloat-candidates.results.csv, which is dominated by 'not found - already gone': entries were removed by hand, or by a Windows update, between the list being built and being applied. It now regenerates on ANY run once it is older than staleAfterDays, and the apply step drops rows whose target has already vanished instead of reporting each one as a failure.",
+    "staleAfterDays": 3,
+    "enabled": true,
+    "_comment_reportPath": "Empty means the default location under the reports folder. Set an absolute path only to move the list somewhere else.",
     "reportPath": "",
-    "_comment_policy": "Balanced = no launch record means keep. Aggressive = no launch record means remove, except dev tooling, games in the play window, hardware control panels, and named keeps.",
-    "policy": "Aggressive",
+    "_comment_policy": "Balanced = no launch record means keep. Aggressive = no launch record means remove, except dev tooling, games in the play window, hardware control panels, and named keeps. Balanced is the shipped default deliberately: absence of evidence is not evidence, and Store apps carry no launch record at all, so Aggressive proposed removing Photos, Paint, Snipping Tool and the Xbox app on this machine. Nothing is ever applied unattended either way - this only decides which way the Decision column leans before you read it.",
+    "policy": "Balanced",
     "unusedAfterDays": 14
   }
 }
