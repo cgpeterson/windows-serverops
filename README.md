@@ -204,6 +204,14 @@ degrades gracefully without it.
 usually the right choice and is not a problem; it is noted only because the driver step
 now reports it.
 
+**Drivers can be held back from nightly installs** with `drivers.hold`, even when
+`installFromWindowsUpdate` is on. A GPU driver is the usual case: it is the one most
+likely to break something that was working (a CUDA stack, a card whose support ends in a
+newer branch), and the vendor's own tool often updates it anyway. Each rule is
+`{ match, class, reason }`; a held update is still listed in the report, with the reason,
+so a hold is never invisible. The tracked default is empty; this machine holds NVIDIA in
+its local override.
+
 **A drive's `TemperatureMax` is its rated ceiling, not a high-water mark.** This one
 reports 90 °C while sitting at 31 °C, which is why the report labels it "rated max".
 

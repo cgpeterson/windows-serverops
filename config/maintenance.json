@@ -36,7 +36,9 @@
     "installFromWindowsUpdate": true,
     "installOnDeepRunOnly": false,
     "staleAfterDays": 1095,
-    "reportBios": true
+    "reportBios": true,
+    "_hold_comment": "Drivers to keep out of unattended installs even when installFromWindowsUpdate is on - typically a GPU driver pinned for a CUDA stack, or one whose vendor tool updates it. Each rule is { match, class, reason }: match is a case-insensitive substring of the update's title, manufacturer, provider or model; class is the driver class (Display, Net, ...). Every field a rule gives must match. Held updates are still listed in the report, with the reason. Empty here; set per machine in profile/maintenance.local.json.",
+    "hold": []
   },
 
   "restorePoint": {

@@ -110,7 +110,7 @@ $Skip = Split-KeyList $Skip
 # locations through it.
 $moduleOrder = @(
     'Paths', 'Config', 'Logging', 'Findings', 'Util', 'System',
-    'Telemetry', 'Report', 'History', 'Plugins', 'Steps', 'Debloat', 'Runner'
+    'Telemetry', 'Report', 'History', 'Plugins', 'Drivers', 'Steps', 'Debloat', 'Runner'
 )
 foreach ($m in $moduleOrder) {
     $path = Join-Path $Root "src\Modules\$m.psm1"

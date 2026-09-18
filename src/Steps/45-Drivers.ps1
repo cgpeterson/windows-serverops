@@ -9,6 +9,10 @@
     Firmware is reported and never touched, for the same reason taken further: a failed
     BIOS flash on an always-on machine with nobody watching is unrecoverable without a
     spare board.
+
+    When installs are on, drivers.hold can still keep named drivers out of them -- a GPU
+    driver pinned for a CUDA stack, say (Drivers.psm1). Held updates are listed with
+    their reason and never installed.
 #>
 
 @{
@@ -119,21 +123,35 @@
 
             $offered = New-Object System.Collections.Generic.List[object]
             $coll    = New-Object -ComObject Microsoft.Update.UpdateColl
+            $rules   = @(Get-MaintDriverHold)
+            $held    = New-Object System.Collections.Generic.List[string]
 
             foreach ($u in $result.Updates) {
+                # A held driver is still listed, with why: a hold nobody can see is a driver
+                # that silently never updates.
+                $reason = Test-MaintDriverHeld -Update $u -Rules $rules
+                if ($reason) { $held.Add("$($u.Title) ($reason)") }
                 $offered.Add([pscustomobject]@{
                     Driver = $u.Title
                     Size   = Format-MaintSize ([double]$u.MaxDownloadSize)
-                    Action = if ($mayInstall) { 'install' } else { 'reported only' }
+                    Action = if ($reason) { "held: $reason" } elseif ($mayInstall) { 'install' } else { 'reported only' }
                 })
-                if ($mayInstall) {
+                if ($mayInstall -and -not $reason) {
                     if ($u.EulaAccepted -eq $false) { try { $u.AcceptEula() } catch { } }
                     [void]$coll.Add($u)
                 }
             }
             Add-MaintSection -Title 'Driver updates available' -Body $offered.ToArray()
 
-            if ($mayInstall -and $coll.Count -gt 0) {
+            if ($held.Count) {
+                Add-MaintFinding -Title "$($held.Count) driver update(s) held back by drivers.hold" `
+                    -Detail ((@($held) | Select-Object -First 4) -join '; ') `
+                    -Severity 'Info' -Source 'drivers'
+            }
+
+            if ($mayInstall -and $coll.Count -eq 0) {
+                # Everything on offer was held: the finding above already says so.
+            } elseif ($mayInstall) {
                 if (Test-MaintChangeAllowed $ctx "download and install $($coll.Count) driver update(s)") {
                     $dl = $session.CreateUpdateDownloader(); $dl.Updates = $coll; $dl.Download() | Out-Null
                     $inst = $session.CreateUpdateInstaller(); $inst.Updates = $coll
